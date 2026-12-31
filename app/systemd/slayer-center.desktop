@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Slayer Control Center
+Comment=GameGaraj Slayer X7T-5070 Donanım ve RGB Kontrol Merkezi
+Exec=/usr/bin/python3 /opt/slayer-control-center/app/main.py
+Icon=preferences-desktop-keyboard
+Terminal=false
+Categories=System;Settings;HardwareSettings;
+Keywords=gamegaraj;slayer;x7t;rgb;fan;battery;uniwill;
+StartupNotify=true

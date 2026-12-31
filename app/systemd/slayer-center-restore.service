@@ -1,0 +1,10 @@
+[Unit]
+Description=Slayer Control Center — Oturum Açılışında Klavye RGB ve Pil Ayarlarını Geri Yükle
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/slayer-control-center/app/main.py --restore
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,30 @@
+# GameGaraj Slayer X7T-5070 — Şifresiz (sudo'suz) kullanıcı erişimi için udev kuralları
+# Güvenlik: Yalnızca doğrulanan LED'ler, BAT0/charge_types ve güvenli klavye anahtarları açılır.
+# charge_control_end_threshold dosyasına KESİNLİKLE dokunulmaz.
+
+# 1. Klavye RGB ve Durum LED'i (uniwill:multicolor:*)
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="uniwill:multicolor:*", \
+    RUN+="/usr/bin/chgrp wheel /sys%p/multi_intensity /sys%p/brightness", \
+    RUN+="/usr/bin/chmod 0664 /sys%p/multi_intensity /sys%p/brightness"
+
+# 2. Pil Koruma Modu (yalnızca charge_types: Standard / Long_Life / Trickle)
+ACTION=="add|change", SUBSYSTEM=="power_supply", KERNEL=="BAT0", TEST=="/sys%p/charge_types", \
+    RUN+="/usr/bin/chgrp wheel /sys%p/charge_types", \
+    RUN+="/usr/bin/chmod 0664 /sys%p/charge_types"
+
+# 3. Güvenli uniwill-laptop platform anahtarları (fn_lock, super_key_enable, usb_powershare_high, ac_auto_boot)
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="INOU0000:*", TEST=="/sys%p/fn_lock", \
+    RUN+="/usr/bin/chgrp wheel /sys%p/fn_lock", \
+    RUN+="/usr/bin/chmod 0664 /sys%p/fn_lock"
+
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="INOU0000:*", TEST=="/sys%p/super_key_enable", \
+    RUN+="/usr/bin/chgrp wheel /sys%p/super_key_enable", \
+    RUN+="/usr/bin/chmod 0664 /sys%p/super_key_enable"
+
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="INOU0000:*", TEST=="/sys%p/usb_powershare_high", \
+    RUN+="/usr/bin/chgrp wheel /sys%p/usb_powershare_high", \
+    RUN+="/usr/bin/chmod 0664 /sys%p/usb_powershare_high"
+
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="INOU0000:*", TEST=="/sys%p/ac_auto_boot", \
+    RUN+="/usr/bin/chgrp wheel /sys%p/ac_auto_boot", \
+    RUN+="/usr/bin/chmod 0664 /sys%p/ac_auto_boot"

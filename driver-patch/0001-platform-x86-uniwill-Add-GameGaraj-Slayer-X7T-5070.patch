@@ -1,0 +1,62 @@
+From: Slayer X7T Linux Contributors <slayer-x7t@users.noreply.github.com>
+Subject: [PATCH] platform/x86: uniwill: Add support for GameGaraj Slayer X7T-5070
+
+Add a DMI entry for the GameGaraj Slayer X7T-5070 (Intel i7-14650HX,
+NVIDIA GeForce RTX 5070 Laptop GPU 115W, AIstone/Uniwill ODM).
+
+Because the BIOS reports a generic board_name ("Standard"), matching is
+strictly performed using the sys_vendor + product_name + product_sku
+triplet ("GAME GARAJ" / "SLAYER X7T-5070" / "X7T V1").
+
+Verified interfaces on Linux 7.3+ (CachyOS):
+- Multicolor RGB keyboard backlight (0-50 per channel, brightness 0-4)
+- Multicolor status LED (max_brightness 200)
+- Hwmon CPU/GPU temperatures and Main/Secondary fan RPM sensors
+- Battery charging profiles via charge_types (Trickle, Standard, Long_Life)
+- WMI hotkeys via INOU0000:00
+
+Battery charge_control_end_threshold is intentionally NOT enabled.
+
+Signed-off-by: Slayer X7T Linux Contributors <slayer-x7t@users.noreply.github.com>
+---
+ uniwill-acpi.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/uniwill-acpi.c b/uniwill-acpi.c
+index 1111111..2222222 100644
+--- a/uniwill-acpi.c
++++ b/uniwill-acpi.c
+@@ -3114,7 +3114,32 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
+ 	.kbd_led_max_brightness = 2,
+ };
+ 
++static struct uniwill_device_descriptor gamegaraj_slayer_x7t_5070_descriptor __initdata = {
++	.features = UNIWILL_FEATURE_FN_LOCK |
++		    UNIWILL_FEATURE_SUPER_KEY |
++		    UNIWILL_FEATURE_LIGHTBAR |
++		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
++		    UNIWILL_FEATURE_CPU_TEMP |
++		    UNIWILL_FEATURE_GPU_TEMP |
++		    UNIWILL_FEATURE_PRIMARY_FAN |
++		    UNIWILL_FEATURE_SECONDARY_FAN |
++		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT,
++	.kbd_led_single_color = false,
++	.kbd_led_max_brightness = 4,
++	.lightbar_max_intensity = 200,
++};
++
+ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
++	{
++		.ident = "GameGaraj Slayer X7T-5070",
++		.matches = {
++			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "GAME GARAJ"),
++			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "SLAYER X7T-5070"),
++			DMI_EXACT_MATCH(DMI_PRODUCT_SKU, "X7T V1"),
++		},
++		.driver_data = &gamegaraj_slayer_x7t_5070_descriptor,
++	},
+ 	{
+ 		.ident = "AiStone X4SP4NAL",
+ 		.matches = {
+-- 
+2.47.0
