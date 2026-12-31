@@ -168,6 +168,12 @@ class MainWindow(QMainWindow):
         self._idle_controller.idle_timeout_reached.connect(self._on_kbd_idle_dim)
         self._idle_controller.activity_resumed.connect(self._on_kbd_idle_resume)
 
+        # Renk çarkı sürüklenirken diske aşırı yazımı önlemek için debounced kayıt
+        self._save_debounce_timer = QTimer(self)
+        self._save_debounce_timer.setSingleShot(True)
+        self._save_debounce_timer.setInterval(400)
+        self._save_debounce_timer.timeout.connect(lambda: save_config(self._config))
+
         self._status_bar = QStatusBar(self)
         self.setStatusBar(self._status_bar)
 
@@ -535,12 +541,16 @@ class MainWindow(QMainWindow):
         self._platform_profile_container = QHBoxLayout()
         p_lay.addLayout(self._platform_profile_container)
 
-        # Panel Yenileme Hızı + GPU Modu + UEFI Kısayolu
+        # Canlı RAPL / GPU Tavan / GPU Modu bilgisi (ayrı satır, wordWrap açık — çakışma yok)
+        self._lbl_epp_gpu_limit = QLabel("CPU PL1/PL2: —  |  GPU Tavan: —")
+        self._lbl_epp_gpu_limit.setWordWrap(True)
+        self._lbl_epp_gpu_limit.setStyleSheet("font-weight: 600; color: #7dd3fc;")
+        p_lay.addWidget(self._lbl_epp_gpu_limit)
+
+        # Panel Yenileme Hızı + UEFI MUX Kısayolu (kendi satırında ferah düzen)
         disp_row = QHBoxLayout()
         disp_row.setSpacing(8)
-        self._lbl_epp_gpu_limit = QLabel("CPU EPP: —  |  GPU Tavan: —")
-        self._lbl_epp_gpu_limit.setStyleSheet("font-weight: 600; color: #7dd3fc;")
-        disp_row.addWidget(self._lbl_epp_gpu_limit, 1)
+        disp_row.addWidget(QLabel("Panel Hızı:"))
 
         self._btn_hz_60 = QPushButton("60 Hz")
         self._btn_hz_60.setCheckable(True)
@@ -558,6 +568,7 @@ class MainWindow(QMainWindow):
 
         disp_row.addWidget(self._btn_hz_60)
         disp_row.addWidget(self._btn_hz_180)
+        disp_row.addStretch()
         disp_row.addWidget(self._btn_uefi_mux)
         p_lay.addLayout(disp_row)
 
@@ -790,16 +801,17 @@ class MainWindow(QMainWindow):
 
     def _on_wheel_changed(self, r: int, g: int, b: int) -> None:
         self._config.keyboard.color = [r, g, b]
-        self._apply_keyboard_engine()
+        # Aktif efekti durdurmadan/kaybetmeden temel rengi anlık güncelle
+        self._effect_engine.update_base_color((r, g, b))
         self._restart_auto_off_timer()
-        save_config(self._config)
+        self._save_debounce_timer.start()
 
     def _select_preset_color(self, rgb: tuple[int, int, int]) -> None:
         self._color_wheel.set_rgb(*rgb)
         self._config.keyboard.color = [rgb[0], rgb[1], rgb[2]]
-        self._apply_keyboard_engine()
+        self._effect_engine.update_base_color(rgb)
         self._restart_auto_off_timer()
-        save_config(self._config)
+        self._save_debounce_timer.start()
 
     def _on_kbd_controls_changed(self) -> None:
         self._config.keyboard.brightness = self._slider_brightness.value()
@@ -1027,13 +1039,20 @@ class MainWindow(QMainWindow):
         else:
             self._card_gpu.set_data("—", "GPU uyuyor veya nvidia-smi yok")
 
-        # GPU Güç
+        # GPU Güç (nvidia-smi power.limit [N/A] döndüğünde gerçek donanım ctgp_offset hedefini göster)
+        ctgp_target_w = (GPU_BASE_TGP_W + snap.ctgp_offset) if snap.ctgp_offset is not None else None
+        effective_gpu_lim = snap.gpu_power_limit_w if snap.gpu_power_limit_w is not None else ctgp_target_w
+
         if snap.gpu_power_draw_w is not None:
-            lim = snap.gpu_power_limit_w or snap.gpu_power_max_w
-            sub = f"Tavan: {lim:.0f} W (Max {snap.gpu_power_max_w:.0f} W)" if (lim and snap.gpu_power_max_w) else "nvidia-smi"
+            if ctgp_target_w is not None:
+                sub = f"Hedef: {ctgp_target_w} W (cTGP +{snap.ctgp_offset}, Max 115 W)"
+            elif effective_gpu_lim and snap.gpu_power_max_w:
+                sub = f"Tavan: {effective_gpu_lim:.0f} W (Max {snap.gpu_power_max_w:.0f} W)"
+            else:
+                sub = "nvidia-smi"
             self._card_gpu_pwr.set_data(f"{snap.gpu_power_draw_w:.1f} W", sub, "#c084fc")
-        elif snap.gpu_power_max_w is not None:
-            self._card_gpu_pwr.set_data(f"Max {snap.gpu_power_max_w:.0f} W", f"Varsayılan: {snap.gpu_power_default_w or 0:.0f} W", "#c084fc")
+        elif effective_gpu_lim is not None:
+            self._card_gpu_pwr.set_data(f"Hedef {effective_gpu_lim:.0f} W", f"Varsayılan: {snap.gpu_power_default_w or 50:.0f} W", "#c084fc")
         else:
             self._card_gpu_pwr.set_data("—", "nvidia-smi yok")
 
@@ -1069,13 +1088,16 @@ class MainWindow(QMainWindow):
         self._btn_hz_180.setChecked(hz == 180)
 
         epp = snap.cpu_epp or "bilinmiyor"
-        gpu_lim_txt = (
-            f"{snap.gpu_power_limit_w:.0f} W"
-            if snap.gpu_power_limit_w is not None
-            else (f"Max {snap.gpu_power_max_w:.0f} W" if snap.gpu_power_max_w is not None else "N/A")
-        )
+        if ctgp_target_w is not None:
+            gpu_lim_txt = f"{ctgp_target_w} W (cTGP +{snap.ctgp_offset})"
+        elif snap.gpu_power_limit_w is not None:
+            gpu_lim_txt = f"{snap.gpu_power_limit_w:.0f} W"
+        elif snap.gpu_power_max_w is not None:
+            gpu_lim_txt = f"Max {snap.gpu_power_max_w:.0f} W"
+        else:
+            gpu_lim_txt = "N/A"
         rapl_txt = f"PL1/PL2: {snap.cpu_pl1_w}/{snap.cpu_pl2_w} W" if (snap.cpu_pl1_w and snap.cpu_pl2_w) else f"EPP: {epp}"
-        self._lbl_epp_gpu_limit.setText(f"{rapl_txt}  |  GPU Tavan: {gpu_lim_txt}  |  {snap.gpu_mode_detected}")
+        self._lbl_epp_gpu_limit.setText(f"{rapl_txt}  |  GPU Hedef: {gpu_lim_txt}  |  {snap.gpu_mode_detected}")
 
         if snap.platform_profile and snap.platform_profile_choices:
             self._lbl_power_info.setText(f"ACPI platform_profile aktif: {snap.platform_profile}")

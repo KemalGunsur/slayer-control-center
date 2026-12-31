@@ -8,6 +8,7 @@ Kesin Güvenlik Kuralları:
 
 from __future__ import annotations
 
+import logging
 import math
 import random
 import re
@@ -16,6 +17,8 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+logger = logging.getLogger("slayer.hw")
 
 from .config import (
     FACTORY_PROFILES,
@@ -179,8 +182,10 @@ class HardwareBackend:
 
         tgp_w = GPU_BASE_TGP_W + clamped_ctgp
         label = str(FACTORY_PROFILES.get(mode, {}).get("label", "Özel Mod"))
-        summary = f"{label} uygulandı — CPU {clamped_pl1}/{clamped_pl2} W, GPU {tgp_w} W (cTGP +{clamped_ctgp})"
+        summary = f"{label}: CPU {clamped_pl1}/{clamped_pl2} W, GPU {tgp_w} W (cTGP +{clamped_ctgp})"
+        print(f"[slayer-hw] {summary} | RAPL={msg_rapl} | cTGP={msg_ctgp}", flush=True)
         if warnings:
+            print(f"[slayer-hw] UYARI: {'; '.join(warnings)}", flush=True)
             return False, f"{summary} | Uyarı: {'; '.join(warnings)}"
         return True, summary
 
@@ -637,14 +642,31 @@ class SysfsBackend(HardwareBackend):
         ok1, msg1 = _write_text(p1, f"{c_pl2 * 1_000_000}\n")
         if not ok1:
             return False, msg1
-        return True, f"CPU PL1/PL2 = {c_pl1}/{c_pl2} W"
+
+        # Geri okuma (read-back) doğrulaması
+        rb0 = _read_text(p0)
+        rb1 = _read_text(p1)
+        rb_pl1 = round(int(rb0) / 1_000_000) if (rb0 and rb0.isdigit()) else None
+        rb_pl2 = round(int(rb1) / 1_000_000) if (rb1 and rb1.isdigit()) else None
+        if rb_pl1 != c_pl1 or rb_pl2 != c_pl2:
+            return False, f"Yazılan {c_pl1}/{c_pl2} W ama geri okunan {rb_pl1}/{rb_pl2} W (firmware/powerd sınırlıyor olabilir)"
+        return True, f"Doğrulandı {rb_pl1}/{rb_pl2} W"
 
     def write_ctgp_offset(self, offset_w: int) -> tuple[bool, str]:
         clamped = max(MIN_CTGP_OFFSET, min(MAX_CTGP_OFFSET, int(offset_w)))
         target = UNIWILL_PLATFORM_DEV / "ctgp_offset"
         if not target.exists():
             return False, f"ctgp_offset bulunamadı: {target}"
-        return _write_text(target, f"{clamped}\n")
+        ok, msg = _write_text(target, f"{clamped}\n")
+        if not ok:
+            return False, msg
+
+        # Geri okuma (read-back) doğrulaması
+        rb = _read_text(target)
+        rb_val = int(rb) if (rb and rb.isdigit()) else None
+        if rb_val != clamped:
+            return False, f"Yazılan +{clamped} W ama geri okunan +{rb_val} W (EC/nvidia-powerd geri çevirmiş olabilir)"
+        return True, f"Doğrulandı +{rb_val} W ({GPU_BASE_TGP_W + rb_val} W)"
 
     def write_panel_refresh_rate(self, hz: int) -> tuple[bool, str]:
         if shutil.which("kscreen-doctor") is None:
