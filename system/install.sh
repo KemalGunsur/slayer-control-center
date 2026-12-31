@@ -47,7 +47,7 @@ if ! lsmod | grep -q '^uniwill_laptop'; then
     modprobe uniwill-laptop force=1 || echo "    Uyarı: modprobe başarısız oldu (yeniden başlatma gerekebilir)."
 fi
 udevadm control --reload-rules
-udevadm trigger --subsystem-match=leds --subsystem-match=power_supply --subsystem-match=platform
+udevadm trigger --subsystem-match=leds --subsystem-match=power_supply --subsystem-match=platform --subsystem-match=powercap
 
 echo "==> [6/6] Oturum açılışında ayar geri yükleme servisi (systemd --user)"
 if [[ -n "${TARGET_USER}" && "${TARGET_USER}" != "root" ]]; then
@@ -74,3 +74,5 @@ fi
 
 echo ""
 echo "Kurulum tamamlandı! Başlatmak için: slayer-control-center"
+echo "Fiziksel mod tuşu (F14) için KDE Sistem Ayarları -> Kısayollar -> Yeni Komut:"
+echo "  Komut: slayer-control-center --cycle-profile   |   Kısayol: F14"

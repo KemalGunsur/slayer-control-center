@@ -17,7 +17,16 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import VALID_CHARGE_TYPES
+from .config import (
+    FACTORY_PROFILES,
+    GPU_BASE_TGP_W,
+    MAX_CPU_PL1_W,
+    MAX_CPU_PL2_W,
+    MAX_CTGP_OFFSET,
+    MIN_CPU_PL_W,
+    MIN_CTGP_OFFSET,
+    VALID_CHARGE_TYPES,
+)
 
 KBD_LED_PATH = Path("/sys/class/leds/uniwill:multicolor:kbd_backlight")
 STATUS_LED_PATH = Path("/sys/class/leds/uniwill:multicolor:status")
@@ -27,6 +36,7 @@ PLATFORM_PROFILE_PATH = Path("/sys/firmware/acpi/platform_profile")
 PLATFORM_PROFILE_CHOICES_PATH = Path("/sys/firmware/acpi/platform_profile_choices")
 CPU_EPP_PATH = Path("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
 UNIWILL_PLATFORM_DEV = Path("/sys/bus/platform/devices/INOU0000:00")
+INTEL_RAPL_PKG_PATH = Path("/sys/class/powercap/intel-rapl:0")
 DRM_BASE = Path("/sys/class/drm")
 
 KBD_MAX_INTENSITY = 50  # uniwill-laptop: kanal başına 0-50
@@ -34,9 +44,12 @@ KBD_MAX_INTENSITY = 50  # uniwill-laptop: kanal başına 0-50
 SAFE_UNIWILL_SWITCHES = {
     "fn_lock",
     "super_key_enable",
+    "touchpad_toggle_enable",
     "usb_powershare_high",
     "ac_auto_boot",
 }
+
+VALID_USB_C_PRIORITIES = ("charging", "performance")
 
 VALID_POWER_PROFILES = ("power-saver", "balanced", "performance")
 
@@ -80,6 +93,9 @@ class TelemetrySnapshot:
     platform_profile: str | None = None
     platform_profile_choices: list[str] | None = None
     os_power_profile: str | None = None  # powerprofilesctl: power-saver / balanced / performance
+    cpu_pl1_w: int | None = None
+    cpu_pl2_w: int | None = None
+    ctgp_offset: int | None = None
     panel_refresh_hz: int | None = None
     panel_refresh_choices: list[int] | None = None
 
@@ -124,7 +140,54 @@ class HardwareBackend:
     def write_os_power_profile(self, profile: str) -> tuple[bool, str]:
         raise NotImplementedError
 
+    def write_cpu_power_limits(self, pl1_w: int, pl2_w: int) -> tuple[bool, str]:
+        raise NotImplementedError
+
+    def write_ctgp_offset(self, offset_w: int) -> tuple[bool, str]:
+        raise NotImplementedError
+
+    def apply_performance_profile(
+        self,
+        *,
+        mode: str,
+        pl1_w: int,
+        pl2_w: int,
+        ctgp_offset: int,
+        os_profile: str | None = None,
+    ) -> tuple[bool, str]:
+        """Güvenli sınırlar içinde OS profili + CPU PL1/PL2 + GPU cTGP ofsetini uygular.
+
+        Herhangi bir sysfs dosyası eksik veya yazma izni yoksa çökmeden uyarı döndürür.
+        """
+        clamped_pl1 = max(MIN_CPU_PL_W, min(MAX_CPU_PL1_W, int(pl1_w)))
+        clamped_pl2 = max(clamped_pl1, min(MAX_CPU_PL2_W, int(pl2_w)))
+        clamped_ctgp = max(MIN_CTGP_OFFSET, min(MAX_CTGP_OFFSET, int(ctgp_offset)))
+
+        warnings: list[str] = []
+        if os_profile:
+            ok_os, msg_os = self.write_os_power_profile(os_profile)
+            if not ok_os:
+                warnings.append(f"OS profili: {msg_os}")
+
+        ok_rapl, msg_rapl = self.write_cpu_power_limits(clamped_pl1, clamped_pl2)
+        if not ok_rapl:
+            warnings.append(f"CPU RAPL: {msg_rapl}")
+
+        ok_ctgp, msg_ctgp = self.write_ctgp_offset(clamped_ctgp)
+        if not ok_ctgp:
+            warnings.append(f"GPU cTGP: {msg_ctgp}")
+
+        tgp_w = GPU_BASE_TGP_W + clamped_ctgp
+        label = str(FACTORY_PROFILES.get(mode, {}).get("label", "Özel Mod"))
+        summary = f"{label} uygulandı — CPU {clamped_pl1}/{clamped_pl2} W, GPU {tgp_w} W (cTGP +{clamped_ctgp})"
+        if warnings:
+            return False, f"{summary} | Uyarı: {'; '.join(warnings)}"
+        return True, summary
+
     def write_panel_refresh_rate(self, hz: int) -> tuple[bool, str]:
+        raise NotImplementedError
+
+    def read_panel_refresh(self) -> tuple[int | None, list[int] | None]:
         raise NotImplementedError
 
     def reboot_to_uefi(self) -> tuple[bool, str]:
@@ -135,6 +198,19 @@ class HardwareBackend:
 
     def write_optional_switch(self, attr_name: str, enabled: bool) -> tuple[bool, str]:
         raise NotImplementedError
+
+    def read_usb_c_power_priority(self) -> str | None:
+        raise NotImplementedError
+
+    def write_usb_c_power_priority(self, mode: str) -> tuple[bool, str]:
+        raise NotImplementedError
+
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _strip_ansi(text: str) -> str:
+    return ANSI_ESCAPE_RE.sub("", text)
 
 
 def _read_text(path: Path) -> str | None:
@@ -306,7 +382,43 @@ class SysfsBackend(HardwareBackend):
         return None
 
     @staticmethod
-    def _read_panel_refresh() -> tuple[int | None, list[int] | None]:
+    def _parse_kscreen_modes(stdout: str) -> tuple[str | None, int | None, dict[int, str]]:
+        """kscreen-doctor -o çıktısından (edp_name, active_hz, {hz: mode_id}) döndürür."""
+        clean = _strip_ansi(stdout)
+        edp_name: str | None = None
+        active_hz: int | None = None
+        hz_to_mode_id: dict[int, str] = {}
+
+        in_edp = False
+        for line in clean.splitlines():
+            out_m = re.search(r"Output:\s+\d+\s+(\S+)", line)
+            if out_m:
+                name = out_m.group(1)
+                in_edp = name.lower().startswith("edp")
+                if in_edp:
+                    edp_name = name
+                continue
+
+            if not in_edp:
+                continue
+
+            if "Modes:" in line:
+                # Örnek: 1:2560x1600@60.00!  2:2560x1600@180.00*  3:640x480@59.94
+                best_area: dict[int, int] = {}
+                for m in re.finditer(r"(\d+):(\d+)x(\d+)@(\d+(?:\.\d+)?)([*!]*)", line):
+                    mode_id = m.group(1)
+                    area = int(m.group(2)) * int(m.group(3))
+                    hz = round(float(m.group(4)))
+                    flags = m.group(5)
+                    if 40 <= hz <= 360:
+                        if hz not in best_area or area >= best_area[hz]:
+                            best_area[hz] = area
+                            hz_to_mode_id[hz] = mode_id
+                        if "*" in flags:
+                            active_hz = hz
+        return edp_name, active_hz, hz_to_mode_id
+
+    def read_panel_refresh(self) -> tuple[int | None, list[int] | None]:
         if shutil.which("kscreen-doctor") is None:
             return None, None
         try:
@@ -319,16 +431,8 @@ class SysfsBackend(HardwareBackend):
             )
             if proc.returncode != 0:
                 return None, None
-            # Örnek: 1:2560x1600@180*!  2:2560x1600@60
-            active_hz: int | None = None
-            rates: set[int] = set()
-            for match in re.finditer(r"@(\d+)(\*!?|\!\*?)?", proc.stdout):
-                hz = int(match.group(1))
-                if 40 <= hz <= 360:
-                    rates.add(hz)
-                    if match.group(2) and "*" in match.group(2):
-                        active_hz = hz
-            return active_hz, sorted(rates) if rates else None
+            _edp, active_hz, hz_map = self._parse_kscreen_modes(proc.stdout)
+            return active_hz, sorted(hz_map.keys()) if hz_map else None
         except (OSError, subprocess.SubprocessError):
             return None, None
 
@@ -387,7 +491,17 @@ class SysfsBackend(HardwareBackend):
 
         snap.cpu_epp = _read_text(CPU_EPP_PATH)
         snap.os_power_profile = self._read_os_power_profile()
-        snap.panel_refresh_hz, snap.panel_refresh_choices = self._read_panel_refresh()
+
+        pl1_raw = _read_text(INTEL_RAPL_PKG_PATH / "constraint_0_power_limit_uw")
+        pl2_raw = _read_text(INTEL_RAPL_PKG_PATH / "constraint_1_power_limit_uw")
+        if pl1_raw and pl1_raw.isdigit():
+            snap.cpu_pl1_w = round(int(pl1_raw) / 1_000_000)
+        if pl2_raw and pl2_raw.isdigit():
+            snap.cpu_pl2_w = round(int(pl2_raw) / 1_000_000)
+
+        ctgp_raw = _read_text(UNIWILL_PLATFORM_DEV / "ctgp_offset")
+        if ctgp_raw and ctgp_raw.isdigit():
+            snap.ctgp_offset = int(ctgp_raw)
 
         if PLATFORM_PROFILE_PATH.exists():
             snap.platform_profile = _read_text(PLATFORM_PROFILE_PATH)
@@ -510,19 +624,40 @@ class SysfsBackend(HardwareBackend):
         except (OSError, subprocess.SubprocessError) as exc:
             return False, str(exc)
 
+    def write_cpu_power_limits(self, pl1_w: int, pl2_w: int) -> tuple[bool, str]:
+        c_pl1 = max(MIN_CPU_PL_W, min(MAX_CPU_PL1_W, int(pl1_w)))
+        c_pl2 = max(c_pl1, min(MAX_CPU_PL2_W, int(pl2_w)))
+        p0 = INTEL_RAPL_PKG_PATH / "constraint_0_power_limit_uw"
+        p1 = INTEL_RAPL_PKG_PATH / "constraint_1_power_limit_uw"
+        if not p0.exists() or not p1.exists():
+            return False, "intel-rapl:0 güç limiti dosyaları bu sistemde bulunamadı"
+        ok0, msg0 = _write_text(p0, f"{c_pl1 * 1_000_000}\n")
+        if not ok0:
+            return False, msg0
+        ok1, msg1 = _write_text(p1, f"{c_pl2 * 1_000_000}\n")
+        if not ok1:
+            return False, msg1
+        return True, f"CPU PL1/PL2 = {c_pl1}/{c_pl2} W"
+
+    def write_ctgp_offset(self, offset_w: int) -> tuple[bool, str]:
+        clamped = max(MIN_CTGP_OFFSET, min(MAX_CTGP_OFFSET, int(offset_w)))
+        target = UNIWILL_PLATFORM_DEV / "ctgp_offset"
+        if not target.exists():
+            return False, f"ctgp_offset bulunamadı: {target}"
+        return _write_text(target, f"{clamped}\n")
+
     def write_panel_refresh_rate(self, hz: int) -> tuple[bool, str]:
         if shutil.which("kscreen-doctor") is None:
             return False, "kscreen-doctor bulunamadı (KDE Plasma 6 gerektirir)"
         try:
-            # Dahili eDP panel adını ve mevcut çözünürlüğü bul
             out = subprocess.run(["kscreen-doctor", "-o"], capture_output=True, text=True, timeout=2.0, check=False)
             if out.returncode != 0:
                 return False, "Ekran bilgisi okunamadı"
-            edp_match = re.search(r"Output:\s+\d+\s+(eDP-\d+)", out.stdout)
-            res_match = re.search(r"(\d+x\d+)@" + str(hz) + r"\b", out.stdout)
-            if not edp_match or not res_match:
+            edp_name, _active, hz_map = self._parse_kscreen_modes(out.stdout)
+            mode_id = hz_map.get(hz)
+            if not edp_name or not mode_id:
                 return False, f"{hz} Hz modu dahili panelde (eDP) bulunamadı"
-            cmd = ["kscreen-doctor", f"output.{edp_match.group(1)}.mode.{res_match.group(1)}@{hz}"]
+            cmd = ["kscreen-doctor", f"output.{edp_name}.mode.{mode_id}"]
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0, check=False)
             if res.returncode == 0:
                 return True, f"Panel yenileme hızı {hz} Hz olarak ayarlandı"
@@ -563,6 +698,24 @@ class SysfsBackend(HardwareBackend):
             return False, f"Nitelik bulunamadı: {target}"
         return _write_text(target, "1\n" if enabled else "0\n")
 
+    def read_usb_c_power_priority(self) -> str | None:
+        val = _read_text(UNIWILL_PLATFORM_DEV / "usb_c_power_priority")
+        if not val:
+            return None
+        for token in val.split():
+            cleaned = token.strip("[]")
+            if token.startswith("[") and cleaned in VALID_USB_C_PRIORITIES:
+                return cleaned
+        return val if val in VALID_USB_C_PRIORITIES else None
+
+    def write_usb_c_power_priority(self, mode: str) -> tuple[bool, str]:
+        if mode not in VALID_USB_C_PRIORITIES:
+            return False, f"Geçersiz Type-C güç önceliği: {mode}"
+        target = UNIWILL_PLATFORM_DEV / "usb_c_power_priority"
+        if not target.exists():
+            return False, f"Nitelik bulunamadı: {target}"
+        return _write_text(target, f"{mode}\n")
+
 
 class MockBackend(HardwareBackend):
     """Windows veya VM'de donanımsız test için tam simülasyon arka ucu (--mock)."""
@@ -578,13 +731,18 @@ class MockBackend(HardwareBackend):
         self._status_brightness: int = 0
         self._charge_type: str = "Standard"
         self._os_power_profile: str = "balanced"
+        self._cpu_pl1_w: int = 75
+        self._cpu_pl2_w: int = 85
+        self._ctgp_offset: int = 50
         self._panel_hz: int = 180
         self._switches: dict[str, bool] = {
             "fn_lock": False,
             "super_key_enable": True,
+            "touchpad_toggle_enable": True,
             "usb_powershare_high": False,
             "ac_auto_boot": False,
         }
+        self._usb_c_priority: str = "charging"
         self.ec_write_count: int = 0
 
     def read_telemetry(self) -> TelemetrySnapshot:
@@ -613,7 +771,7 @@ class MockBackend(HardwareBackend):
             gpu_name="NVIDIA GeForce RTX 5070 Laptop GPU (Mock)",
             gpu_temp_nv_c=round(gpu_temp + 1.0, 1),
             gpu_power_draw_w=gpu_draw,
-            gpu_power_limit_w=115.0,
+            gpu_power_limit_w=float(GPU_BASE_TGP_W + self._ctgp_offset),
             gpu_power_max_w=115.0,
             gpu_power_default_w=50.0,
             gpu_util_pct=gpu_util,
@@ -627,6 +785,9 @@ class MockBackend(HardwareBackend):
             platform_profile=None,
             platform_profile_choices=None,
             os_power_profile=self._os_power_profile,
+            cpu_pl1_w=self._cpu_pl1_w,
+            cpu_pl2_w=self._cpu_pl2_w,
+            ctgp_offset=self._ctgp_offset,
             panel_refresh_hz=self._panel_hz,
             panel_refresh_choices=[60, 180],
         )
@@ -683,6 +844,18 @@ class MockBackend(HardwareBackend):
         self._os_power_profile = profile
         return True, f"Mock sistem güç profili = {profile}"
 
+    def write_cpu_power_limits(self, pl1_w: int, pl2_w: int) -> tuple[bool, str]:
+        self._cpu_pl1_w = max(MIN_CPU_PL_W, min(MAX_CPU_PL1_W, int(pl1_w)))
+        self._cpu_pl2_w = max(self._cpu_pl1_w, min(MAX_CPU_PL2_W, int(pl2_w)))
+        return True, f"Mock CPU PL1/PL2 = {self._cpu_pl1_w}/{self._cpu_pl2_w} W"
+
+    def write_ctgp_offset(self, offset_w: int) -> tuple[bool, str]:
+        self._ctgp_offset = max(MIN_CTGP_OFFSET, min(MAX_CTGP_OFFSET, int(offset_w)))
+        return True, f"Mock ctgp_offset = {self._ctgp_offset} ({GPU_BASE_TGP_W + self._ctgp_offset} W)"
+
+    def read_panel_refresh(self) -> tuple[int | None, list[int] | None]:
+        return self._panel_hz, [60, 180]
+
     def write_panel_refresh_rate(self, hz: int) -> tuple[bool, str]:
         if hz not in (60, 180):
             return False, f"Desteklenmeyen yenileme hızı: {hz} Hz"
@@ -700,3 +873,12 @@ class MockBackend(HardwareBackend):
             return False, "Desteklenmeyen nitelik"
         self._switches[attr_name] = bool(enabled)
         return True, f"Mock {attr_name} = {int(enabled)}"
+
+    def read_usb_c_power_priority(self) -> str | None:
+        return self._usb_c_priority
+
+    def write_usb_c_power_priority(self, mode: str) -> tuple[bool, str]:
+        if mode not in VALID_USB_C_PRIORITIES:
+            return False, f"Geçersiz Type-C güç önceliği: {mode}"
+        self._usb_c_priority = mode
+        return True, f"Mock usb_c_power_priority = {mode}"

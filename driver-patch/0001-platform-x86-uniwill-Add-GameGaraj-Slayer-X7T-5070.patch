@@ -19,26 +19,31 @@ Battery charge_control_end_threshold is intentionally NOT enabled.
 
 Signed-off-by: Slayer X7T Linux Contributors <slayer-x7t@users.noreply.github.com>
 ---
- uniwill-acpi.c | 25 +++++++++++++++++++++++++
- 1 file changed, 25 insertions(+)
+ uniwill-acpi.c | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
 
 diff --git a/uniwill-acpi.c b/uniwill-acpi.c
 index 1111111..2222222 100644
 --- a/uniwill-acpi.c
 +++ b/uniwill-acpi.c
-@@ -3114,7 +3114,32 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
+@@ -3114,7 +3114,37 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
  	.kbd_led_max_brightness = 2,
  };
  
 +static struct uniwill_device_descriptor gamegaraj_slayer_x7t_5070_descriptor __initdata = {
 +	.features = UNIWILL_FEATURE_FN_LOCK |
 +		    UNIWILL_FEATURE_SUPER_KEY |
++		    UNIWILL_FEATURE_TOUCHPAD_TOGGLE |
 +		    UNIWILL_FEATURE_LIGHTBAR |
 +		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
 +		    UNIWILL_FEATURE_CPU_TEMP |
 +		    UNIWILL_FEATURE_GPU_TEMP |
 +		    UNIWILL_FEATURE_PRIMARY_FAN |
 +		    UNIWILL_FEATURE_SECONDARY_FAN |
++		    UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL |
++		    UNIWILL_FEATURE_USB_C_POWER_PRIORITY |
++		    UNIWILL_FEATURE_AC_AUTO_BOOT |
++		    UNIWILL_FEATURE_USB_POWERSHARE |
 +		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT,
 +	.kbd_led_single_color = false,
 +	.kbd_led_max_brightness = 4,

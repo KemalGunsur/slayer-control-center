@@ -28,3 +28,20 @@ ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="INOU0000:*", TEST=="/sys%p
 ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="INOU0000:*", TEST=="/sys%p/ac_auto_boot", \
     RUN+="/usr/bin/chgrp wheel /sys%p/ac_auto_boot", \
     RUN+="/usr/bin/chmod 0664 /sys%p/ac_auto_boot"
+
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="INOU0000:*", TEST=="/sys%p/touchpad_toggle_enable", \
+    RUN+="/usr/bin/chgrp wheel /sys%p/touchpad_toggle_enable", \
+    RUN+="/usr/bin/chmod 0664 /sys%p/touchpad_toggle_enable"
+
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="INOU0000:*", TEST=="/sys%p/usb_c_power_priority", \
+    RUN+="/usr/bin/chgrp wheel /sys%p/usb_c_power_priority", \
+    RUN+="/usr/bin/chmod 0664 /sys%p/usb_c_power_priority"
+
+# 4. GPU cTGP ofseti (0-65 -> 50-115 W) ve Intel RAPL CPU PL1/PL2 güç limitleri
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="INOU0000:*", TEST=="/sys%p/ctgp_offset", \
+    RUN+="/usr/bin/chgrp wheel /sys%p/ctgp_offset", \
+    RUN+="/usr/bin/chmod 0664 /sys%p/ctgp_offset"
+
+ACTION=="add|change", SUBSYSTEM=="powercap", KERNEL=="intel-rapl:0", TEST=="/sys%p/constraint_0_power_limit_uw", \
+    RUN+="/usr/bin/chgrp wheel /sys%p/constraint_0_power_limit_uw /sys%p/constraint_1_power_limit_uw", \
+    RUN+="/usr/bin/chmod 0664 /sys%p/constraint_0_power_limit_uw /sys%p/constraint_1_power_limit_uw"

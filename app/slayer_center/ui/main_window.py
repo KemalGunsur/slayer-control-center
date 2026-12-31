@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -26,12 +26,21 @@ from PySide6.QtWidgets import (
 from .. import __app_name__, __version__
 from ..config import (
     AppConfig,
+    FACTORY_PROFILES,
+    GPU_BASE_TGP_W,
+    MAX_CPU_PL1_W,
+    MAX_CPU_PL2_W,
+    MAX_CTGP_OFFSET,
     MAX_EFFECT_INTERVAL_MS,
+    MIN_CPU_PL_W,
+    MIN_CTGP_OFFSET,
     MIN_EFFECT_INTERVAL_MS,
+    load_config,
     save_config,
 )
 from ..effects import RgbEffectEngine
 from ..hardware import HardwareBackend, KBD_MAX_INTENSITY, TelemetrySnapshot, rgb255_to_intensity
+from ..idle_monitor import IdleLightController
 from ..sleep_monitor import SleepMonitor
 from .color_wheel import ColorWheel
 from .tray import SlayerTrayIcon, build_slayer_icon
@@ -78,10 +87,11 @@ BATTERY_MODES: list[tuple[str, str, str]] = [
     ),
 ]
 
-OS_POWER_PROFILES: list[tuple[str, str]] = [
-    ("Ofis / Tasarruf (power-saver)", "power-saver"),
-    ("Dengeli (balanced)", "balanced"),
-    ("Performans (performance)", "performance"),
+PERF_MODE_BUTTONS: list[tuple[str, str, str]] = [
+    ("Ofis (45W / 50W)", "office", "CPU PL1/PL2: 45/45 W • GPU cTGP: 50 W (offset 0) • power-saver"),
+    ("Oyun (75W / 100W)", "gaming", "CPU PL1/PL2: 75/85 W • GPU cTGP: 100 W (offset 50) • balanced"),
+    ("Extreme (130W / 115W)", "extreme", "CPU PL1/PL2: 130/140 W • GPU cTGP: 115 W (offset 65) • performance"),
+    ("Özel Mod", "custom", "Fabrika Extreme tavanı içinde özel CPU PL1/PL2 ve GPU TGP limitleri"),
 ]
 
 
@@ -116,6 +126,21 @@ class MetricCard(QFrame):
             self._value.setStyleSheet("")
 
 
+class TelemetryWorker(QThread):
+    """Telemetri okumalarını (sysfs, nvidia-smi, powerprofilesctl) GUI thread'ini bloklamadan yapar."""
+
+    snapshot_ready = Signal(object, object)  # TelemetrySnapshot, active_charge_type
+
+    def __init__(self, backend: HardwareBackend, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._backend = backend
+
+    def run(self) -> None:
+        snap = self._backend.read_telemetry()
+        active_mode, _ = self._backend.read_charge_type()
+        self.snapshot_ready.emit(snap, active_mode)
+
+
 class MainWindow(QMainWindow):
     """GameGaraj Slayer X7T-5070 Kontrol Merkezi ana penceresi."""
 
@@ -138,9 +163,10 @@ class MainWindow(QMainWindow):
         self._sleep_monitor.sleep_state_changed.connect(self._effect_engine.set_sleeping)
         self._sleep_monitor.start()
 
-        self._auto_off_timer = QTimer(self)
-        self._auto_off_timer.setSingleShot(True)
-        self._auto_off_timer.timeout.connect(self._on_kbd_auto_off_triggered)
+        self._brightness_before_idle: int | None = None
+        self._idle_controller = IdleLightController(self)
+        self._idle_controller.idle_timeout_reached.connect(self._on_kbd_idle_dim)
+        self._idle_controller.activity_resumed.connect(self._on_kbd_idle_resume)
 
         self._status_bar = QStatusBar(self)
         self.setStatusBar(self._status_bar)
@@ -149,8 +175,12 @@ class MainWindow(QMainWindow):
         self._setup_tray()
         self._apply_initial_state()
 
+        self._panel_refresh_hz: int | None = None
+        self._telemetry_worker: TelemetryWorker | None = None
+        self._refresh_panel_refresh_once()
+
         self._telemetry_timer = QTimer(self)
-        self._telemetry_timer.setInterval(2000)
+        self._telemetry_timer.setInterval(2500)
         self._telemetry_timer.timeout.connect(self._refresh_telemetry)
         self._telemetry_timer.start()
         self._refresh_telemetry()
@@ -441,33 +471,66 @@ class MainWindow(QMainWindow):
         b_lay.addLayout(btn_row)
         lay.addWidget(bat_card)
 
-        # 2. Güç Profili & Panel Yenileme Hızı / GPU Modu Kartı
+        # 2. Fabrika Güç Profilleri, Özel Mod & Panel Yenileme Hızı Kartı
         pwr_card = QFrame()
         pwr_card.setObjectName("GlassCard")
         p_lay = QVBoxLayout(pwr_card)
         p_lay.setContentsMargins(16, 12, 16, 12)
         p_lay.setSpacing(8)
 
-        p_title = QLabel("Güç Profili, Panel Yenileme Hızı & GPU Modu")
+        p_title = QLabel("Performans Modu (CPU RAPL + GPU cTGP), Panel & GPU Modu")
         p_title.setObjectName("SectionTitle")
         p_lay.addWidget(p_title)
 
-        # Yazılımsal Linux Güç Profili (powerprofilesctl veya platform_profile)
-        self._os_pwr_group = QButtonGroup(self)
-        self._os_pwr_group.setExclusive(True)
-        self._os_pwr_buttons: dict[str, QPushButton] = {}
+        self._perf_btn_group = QButtonGroup(self)
+        self._perf_btn_group.setExclusive(True)
+        self._perf_buttons: dict[str, QPushButton] = {}
 
-        os_pwr_row = QHBoxLayout()
-        os_pwr_row.setSpacing(8)
-        for label, key in OS_POWER_PROFILES:
+        perf_row = QHBoxLayout()
+        perf_row.setSpacing(8)
+        for label, key, tip in PERF_MODE_BUTTONS:
             btn = QPushButton(label)
             btn.setCheckable(True)
+            btn.setToolTip(tip)
             btn.setMinimumHeight(34)
-            btn.clicked.connect(lambda _c=False, p=key: self._set_os_power_profile(p))
-            self._os_pwr_group.addButton(btn)
-            self._os_pwr_buttons[key] = btn
-            os_pwr_row.addWidget(btn)
-        p_lay.addLayout(os_pwr_row)
+            btn.clicked.connect(lambda _c=False, m=key: self._select_perf_mode(m))
+            self._perf_btn_group.addButton(btn)
+            self._perf_buttons[key] = btn
+            perf_row.addWidget(btn)
+        p_lay.addLayout(perf_row)
+
+        # Özel Mod (Kilitli Güvenlik Sınırları: PL1 <= 130W, PL2 <= 140W, GPU 50-115W)
+        self._custom_perf_wrap = QWidget()
+        cp_lay = QGridLayout(self._custom_perf_wrap)
+        cp_lay.setContentsMargins(0, 4, 0, 2)
+        cp_lay.setSpacing(6)
+
+        self._lbl_pl1 = QLabel("CPU PL1: 75 W")
+        self._slider_pl1 = QSlider(Qt.Orientation.Horizontal)
+        self._slider_pl1.setRange(MIN_CPU_PL_W, MAX_CPU_PL1_W)
+        self._slider_pl1.valueChanged.connect(self._on_custom_sliders_changed)
+
+        self._lbl_pl2 = QLabel("CPU PL2: 85 W")
+        self._slider_pl2 = QSlider(Qt.Orientation.Horizontal)
+        self._slider_pl2.setRange(MIN_CPU_PL_W, MAX_CPU_PL2_W)
+        self._slider_pl2.valueChanged.connect(self._on_custom_sliders_changed)
+
+        self._lbl_ctgp = QLabel("GPU TGP: 100 W (+50)")
+        self._slider_ctgp = QSlider(Qt.Orientation.Horizontal)
+        self._slider_ctgp.setRange(MIN_CTGP_OFFSET, MAX_CTGP_OFFSET)
+        self._slider_ctgp.valueChanged.connect(self._on_custom_sliders_changed)
+
+        btn_apply_custom = QPushButton("Özel Ayarları Uygula")
+        btn_apply_custom.clicked.connect(self._apply_custom_perf)
+
+        cp_lay.addWidget(self._lbl_pl1, 0, 0)
+        cp_lay.addWidget(self._slider_pl1, 0, 1)
+        cp_lay.addWidget(self._lbl_pl2, 0, 2)
+        cp_lay.addWidget(self._slider_pl2, 0, 3)
+        cp_lay.addWidget(self._lbl_ctgp, 1, 0)
+        cp_lay.addWidget(self._slider_ctgp, 1, 1, 1, 2)
+        cp_lay.addWidget(btn_apply_custom, 1, 3)
+        p_lay.addWidget(self._custom_perf_wrap)
 
         self._platform_profile_container = QHBoxLayout()
         p_lay.addLayout(self._platform_profile_container)
@@ -531,10 +594,27 @@ class MainWindow(QMainWindow):
         self._chk_ac_boot.setToolTip("Şarj adaptörü takılınca otomatik açılır (USB Akıllı Şarj ile aynı anda açılmaz)")
         self._chk_ac_boot.toggled.connect(lambda v: self._toggle_optional_switch("ac_auto_boot", v))
 
+        self._chk_touchpad_toggle = QCheckBox("Dokunmatik Yüzey Kısayolu (touchpad_toggle_enable)")
+        self._chk_touchpad_toggle.setToolTip("Klavyeden dokunmatik yüzeyi açma/kapatma kısayolunu etkinleştir")
+        self._chk_touchpad_toggle.toggled.connect(lambda v: self._toggle_optional_switch("touchpad_toggle_enable", v))
+
+        self._usb_c_row_wrap = QWidget()
+        usbc_lay = QHBoxLayout(self._usb_c_row_wrap)
+        usbc_lay.setContentsMargins(0, 0, 0, 0)
+        usbc_lay.setSpacing(6)
+        usbc_lay.addWidget(QLabel("Type-C Güç Önceliği:"))
+        self._combo_usb_c = QComboBox()
+        self._combo_usb_c.addItem("Şarj Önceliği (charging)", "charging")
+        self._combo_usb_c.addItem("Performans Önceliği (performance)", "performance")
+        self._combo_usb_c.currentIndexChanged.connect(self._on_usb_c_priority_changed)
+        usbc_lay.addWidget(self._combo_usb_c, 1)
+
         sw_grid.addWidget(self._chk_fn_lock, 0, 0)
         sw_grid.addWidget(self._chk_super_key, 0, 1)
         sw_grid.addWidget(self._chk_usb_share, 1, 0)
         sw_grid.addWidget(self._chk_ac_boot, 1, 1)
+        sw_grid.addWidget(self._chk_touchpad_toggle, 2, 0)
+        sw_grid.addWidget(self._usb_c_row_wrap, 2, 1)
         o_lay.addLayout(sw_grid)
         lay.addWidget(self._opt_card)
 
@@ -563,7 +643,7 @@ class MainWindow(QMainWindow):
         self._force_quit = True
         self._effect_engine.stop()
         self._sleep_monitor.stop()
-        self._auto_off_timer.stop()
+        self._idle_controller.stop()
         self._tray.hide()
         self.close()
 
@@ -580,7 +660,7 @@ class MainWindow(QMainWindow):
             return
         self._effect_engine.stop()
         self._sleep_monitor.stop()
-        self._auto_off_timer.stop()
+        self._idle_controller.stop()
         super().closeEvent(event)
 
     # ── İlk Durum ve Etkileşimler ────────────────────────────────────────────
@@ -632,10 +712,14 @@ class MainWindow(QMainWindow):
         if target_bat in self._bat_buttons:
             self._bat_buttons[target_bat].setChecked(True)
 
+        # Fabrika / Özel Performans Modu
+        self._sync_perf_ui_from_config()
+
         # Güvenli donanım anahtarları
         switches = [
             ("fn_lock", self._chk_fn_lock),
             ("super_key_enable", self._chk_super_key),
+            ("touchpad_toggle_enable", self._chk_touchpad_toggle),
             ("usb_powershare_high", self._chk_usb_share),
             ("ac_auto_boot", self._chk_ac_boot),
         ]
@@ -648,6 +732,16 @@ class MainWindow(QMainWindow):
                 chk.blockSignals(True)
                 chk.setChecked(val)
                 chk.blockSignals(False)
+
+        usbc_val = self._backend.read_usb_c_power_priority()
+        self._usb_c_row_wrap.setVisible(usbc_val is not None)
+        if usbc_val is not None:
+            any_visible = True
+            idx = max(0, self._combo_usb_c.findData(usbc_val))
+            self._combo_usb_c.blockSignals(True)
+            self._combo_usb_c.setCurrentIndex(idx)
+            self._combo_usb_c.blockSignals(False)
+
         self._opt_card.setVisible(any_visible)
 
     def _update_kbd_labels(self) -> None:
@@ -660,16 +754,39 @@ class MainWindow(QMainWindow):
         self._lbl_interval.setText(f"EC Güncelleme Aralığı: {iv} ms (~{hz:.1f} Hz)")
 
     def _restart_auto_off_timer(self) -> None:
+        self._brightness_before_idle = None
+        self._idle_controller.reset_dimmed()
         mins = self._config.keyboard.auto_off_minutes
-        if mins > 0 and self._config.keyboard.brightness > 0:
-            self._auto_off_timer.start(mins * 60 * 1000)
-        else:
-            self._auto_off_timer.stop()
+        self._idle_controller.set_timeout_minutes(mins if self._config.keyboard.brightness > 0 else 0)
 
-    def _on_kbd_auto_off_triggered(self) -> None:
-        if self._slider_brightness.value() > 0:
-            self._slider_brightness.setValue(0)
-            self._show_status("Zamanlayıcı süresi doldu — klavye aydınlatması kapatıldı.")
+    def _on_kbd_idle_dim(self) -> None:
+        if self._config.keyboard.brightness <= 0:
+            return
+        self._brightness_before_idle = self._config.keyboard.brightness
+        r, g, b = self._config.keyboard.color
+        self._effect_engine.configure(
+            effect=self._config.keyboard.effect,
+            rgb=(r, g, b),
+            brightness=0,
+            interval_ms=self._config.keyboard.effect_interval_ms,
+            speed=self._config.keyboard.effect_speed,
+        )
+        self._show_status("Boşta kalma süresi doldu — klavye ışığı geçici olarak kapatıldı.")
+
+    def _on_kbd_idle_resume(self) -> None:
+        if self._brightness_before_idle is None:
+            return
+        restore_b = self._brightness_before_idle
+        self._brightness_before_idle = None
+        r, g, b = self._config.keyboard.color
+        self._effect_engine.configure(
+            effect=self._config.keyboard.effect,
+            rgb=(r, g, b),
+            brightness=restore_b,
+            interval_ms=self._config.keyboard.effect_interval_ms,
+            speed=self._config.keyboard.effect_speed,
+        )
+        self._show_status("Etkinlik algılandı — klavye aydınlatması geri açıldı.")
 
     def _on_wheel_changed(self, r: int, g: int, b: int) -> None:
         self._config.keyboard.color = [r, g, b]
@@ -753,17 +870,96 @@ class MainWindow(QMainWindow):
         else:
             self._show_status(f"Pil modu değiştirilemedi: {msg}")
 
-    def _set_os_power_profile(self, profile: str) -> None:
-        ok, msg = self._backend.write_os_power_profile(profile)
-        self._show_status(msg)
-        if ok:
+    def _sync_perf_ui_from_config(self) -> None:
+        mode = self._config.performance.mode
+        if mode in self._perf_buttons:
+            self._perf_buttons[mode].setChecked(True)
+        self._slider_pl1.blockSignals(True)
+        self._slider_pl2.blockSignals(True)
+        self._slider_ctgp.blockSignals(True)
+        self._slider_pl1.setValue(self._config.performance.custom_pl1_w)
+        self._slider_pl2.setValue(self._config.performance.custom_pl2_w)
+        self._slider_ctgp.setValue(self._config.performance.custom_ctgp_offset)
+        self._slider_pl1.blockSignals(False)
+        self._slider_pl2.blockSignals(False)
+        self._slider_ctgp.blockSignals(False)
+        self._update_custom_perf_labels()
+        self._custom_perf_wrap.setVisible(mode == "custom")
+
+    def reload_external_profile(self) -> None:
+        """--cycle-profile (F14) dışarıdan modu değiştirdiğinde arayüzü günceller."""
+        fresh = load_config()
+        self._config.performance = fresh.performance
+        self._sync_perf_ui_from_config()
+        self._refresh_telemetry()
+        lbl = str(FACTORY_PROFILES.get(self._config.performance.mode, {}).get("label", "Özel Mod"))
+        self._show_status(f"Fiziksel mod tuşu (F14): {lbl}")
+
+    def _update_custom_perf_labels(self) -> None:
+        pl1 = self._slider_pl1.value()
+        pl2 = self._slider_pl2.value()
+        off = self._slider_ctgp.value()
+        self._lbl_pl1.setText(f"CPU PL1: {pl1} W")
+        self._lbl_pl2.setText(f"CPU PL2: {pl2} W")
+        self._lbl_ctgp.setText(f"GPU TGP: {GPU_BASE_TGP_W + off} W (+{off})")
+
+    def _on_custom_sliders_changed(self) -> None:
+        # PL2 her zaman PL1'den büyük veya eşit olmalı
+        if self._slider_pl2.value() < self._slider_pl1.value():
+            self._slider_pl2.blockSignals(True)
+            self._slider_pl2.setValue(self._slider_pl1.value())
+            self._slider_pl2.blockSignals(False)
+        self._update_custom_perf_labels()
+
+    def _select_perf_mode(self, mode: str) -> None:
+        self._config.performance.mode = mode
+        self._custom_perf_wrap.setVisible(mode == "custom")
+        if mode in FACTORY_PROFILES:
+            prof = FACTORY_PROFILES[mode]
+            _ok, msg = self._backend.apply_performance_profile(
+                mode=mode,
+                pl1_w=int(prof["pl1_w"]),
+                pl2_w=int(prof["pl2_w"]),
+                ctgp_offset=int(prof["ctgp_offset"]),
+                os_profile=str(prof["os_profile"]),
+            )
+            save_config(self._config)
+            self._show_status(msg)
             self._refresh_telemetry()
+        else:
+            save_config(self._config)
+            self._show_status("Özel Mod seçildi — değerleri ayarlayıp 'Özel Ayarları Uygula'ya basın.")
+
+    def _apply_custom_perf(self) -> None:
+        pl1 = max(MIN_CPU_PL_W, min(MAX_CPU_PL1_W, self._slider_pl1.value()))
+        pl2 = max(pl1, min(MAX_CPU_PL2_W, self._slider_pl2.value()))
+        off = max(MIN_CTGP_OFFSET, min(MAX_CTGP_OFFSET, self._slider_ctgp.value()))
+        self._config.performance.mode = "custom"
+        self._config.performance.custom_pl1_w = pl1
+        self._config.performance.custom_pl2_w = pl2
+        self._config.performance.custom_ctgp_offset = off
+        _ok, msg = self._backend.apply_performance_profile(
+            mode="custom",
+            pl1_w=pl1,
+            pl2_w=pl2,
+            ctgp_offset=off,
+            os_profile="balanced",
+        )
+        save_config(self._config)
+        self._show_status(msg)
+        self._refresh_telemetry()
 
     def _set_panel_hz(self, hz: int) -> None:
         ok, msg = self._backend.write_panel_refresh_rate(hz)
         self._show_status(msg)
         if ok:
-            self._refresh_telemetry()
+            self._refresh_panel_refresh_once()
+
+    def _refresh_panel_refresh_once(self) -> None:
+        hz, _choices = self._backend.read_panel_refresh()
+        self._panel_refresh_hz = hz
+        self._btn_hz_60.setChecked(hz == 60)
+        self._btn_hz_180.setChecked(hz == 180)
 
     def _confirm_reboot_uefi(self) -> None:
         reply = QMessageBox.question(
@@ -794,14 +990,24 @@ class MainWindow(QMainWindow):
         ok, msg = self._backend.write_optional_switch(attr_name, enabled)
         self._show_status(f"{attr_name} = {int(enabled)}" if ok else msg)
 
+    def _on_usb_c_priority_changed(self) -> None:
+        mode = str(self._combo_usb_c.currentData() or "charging")
+        ok, msg = self._backend.write_usb_c_power_priority(mode)
+        self._show_status(f"Type-C güç önceliği: {mode}" if ok else msg)
+
     def _set_platform_profile(self, profile: str) -> None:
         ok, msg = self._backend.write_platform_profile(profile)
         self._show_status(f"Güç profili: {profile}" if ok else msg)
         self._refresh_telemetry()
 
     def _refresh_telemetry(self) -> None:
-        snap: TelemetrySnapshot = self._backend.read_telemetry()
+        if self._telemetry_worker is not None and self._telemetry_worker.isRunning():
+            return
+        self._telemetry_worker = TelemetryWorker(self._backend, self)
+        self._telemetry_worker.snapshot_ready.connect(self._on_telemetry_ready)
+        self._telemetry_worker.start()
 
+    def _on_telemetry_ready(self, snap: TelemetrySnapshot, active_mode: str | None) -> None:
         # CPU
         if snap.cpu_temp_c is not None:
             col = "#f87171" if snap.cpu_temp_c >= 85 else ("#fbbf24" if snap.cpu_temp_c >= 72 else "#58d5ff")
@@ -850,21 +1056,17 @@ class MainWindow(QMainWindow):
         )
 
         # Pil
-        active_mode, _ = self._backend.read_charge_type()
         bat_pct = f"%{snap.battery_capacity_pct}" if snap.battery_capacity_pct is not None else "—"
         cur_txt = f"{snap.battery_current_ma:.0f} mA" if snap.battery_current_ma is not None else ""
         bat_sub = " • ".join(x for x in (active_mode or "", cur_txt) if x)
         self._card_bat.set_data(bat_pct, bat_sub or "BAT0", "#4ade80")
 
         # GPU Modu & Panel
-        hz_txt = f"{snap.panel_refresh_hz} Hz" if snap.panel_refresh_hz else "Panel: —"
+        hz = self._panel_refresh_hz or snap.panel_refresh_hz
+        hz_txt = f"{hz} Hz" if hz else "Panel: —"
         self._card_gpu_mode.set_data(hz_txt, snap.gpu_mode_detected, "#fbbf24")
-        self._btn_hz_60.setChecked(snap.panel_refresh_hz == 60)
-        self._btn_hz_180.setChecked(snap.panel_refresh_hz == 180)
-
-        # Yazılımsal Güç Profili buton durumu
-        if snap.os_power_profile in self._os_pwr_buttons:
-            self._os_pwr_buttons[snap.os_power_profile].setChecked(True)
+        self._btn_hz_60.setChecked(hz == 60)
+        self._btn_hz_180.setChecked(hz == 180)
 
         epp = snap.cpu_epp or "bilinmiyor"
         gpu_lim_txt = (
@@ -872,20 +1074,22 @@ class MainWindow(QMainWindow):
             if snap.gpu_power_limit_w is not None
             else (f"Max {snap.gpu_power_max_w:.0f} W" if snap.gpu_power_max_w is not None else "N/A")
         )
-        self._lbl_epp_gpu_limit.setText(f"CPU EPP: {epp}  |  GPU Tavan: {gpu_lim_txt}  |  {snap.gpu_mode_detected}")
+        rapl_txt = f"PL1/PL2: {snap.cpu_pl1_w}/{snap.cpu_pl2_w} W" if (snap.cpu_pl1_w and snap.cpu_pl2_w) else f"EPP: {epp}"
+        self._lbl_epp_gpu_limit.setText(f"{rapl_txt}  |  GPU Tavan: {gpu_lim_txt}  |  {snap.gpu_mode_detected}")
 
         if snap.platform_profile and snap.platform_profile_choices:
             self._lbl_power_info.setText(f"ACPI platform_profile aktif: {snap.platform_profile}")
             self._rebuild_platform_profile_buttons(snap.platform_profile, snap.platform_profile_choices)
         else:
             self._lbl_power_info.setText(
-                "Yazılımsal mod geçişi KDE powerprofilesctl ile güvenli şekilde çalışır. "
-                "Donanımsal EC watt/fan geçişi için klavyedeki fiziksel mod tuşunu kullanabilirsiniz."
+                "Fabrika profilleri Intel RAPL + uniwill ctgp_offset + powerprofilesctl ile güvenli çalışır "
+                "(fiziksel mod tuşu F14 → slayer-control-center --cycle-profile)."
             )
 
+        cur_mode_lbl = str(FACTORY_PROFILES.get(self._config.performance.mode, {}).get("label", "Özel Mod"))
         self._lbl_dash_power_summary.setText(
-            f"Sistem Profili: {snap.os_power_profile or '—'}   •   CPU EPP: {epp}   •   "
-            f"GPU Tavan: {gpu_lim_txt}   •   Pil Profili: {active_mode or self._config.battery_charge_type}   •   "
+            f"Aktif Mod: {cur_mode_lbl} ({rapl_txt})   •   GPU Tavan: {gpu_lim_txt}   •   "
+            f"Pil Profili: {active_mode or self._config.battery_charge_type}   •   "
             f"Klavye Efekt: {self._config.keyboard.effect} ({self._config.keyboard.effect_interval_ms} ms)"
         )
 
