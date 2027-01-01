@@ -1,0 +1,162 @@
+From 8d88d55668661e615c694a69e0f971c2c1364d69 Mon Sep 17 00:00:00 2001
+From: Slayer X7T Linux Contributors <slayer-x7t@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 12:34:03 +0300
+Subject: [PATCH] platform/x86: uniwill: Add manual_control param and read-only
+ ec_mode_regs
+
+---
+ uniwill-acpi.c | 59 +++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/uniwill-acpi.c b/uniwill-acpi.c
+index 34b10fd..54cda88 100644
+--- a/uniwill-acpi.c
++++ b/uniwill-acpi.c
+@@ -292,6 +292,8 @@
+ #define CHARGING_PROFILE_STATIONARY	0x02
+ #define TOUCHPAD_TOGGLE_OFF		BIT(6)
+ 
++#define EC_ADDR_MODE_INDEX		0x07AB
++
+ #define EC_ADDR_CHARGE_CTRL		0x07B9
+ #define CHARGE_CTRL_MASK		GENMASK(6, 0)
+ #define CHARGE_CTRL_REACHED		BIT(7)
+@@ -439,6 +441,10 @@ static bool force;
+ module_param_unsafe(force, bool, 0);
+ MODULE_PARM_DESC(force, "Force loading without checking for supported devices\n");
+ 
++static bool manual_control = true;
++module_param(manual_control, bool, 0444);
++MODULE_PARM_DESC(manual_control, "Set EC ENABLE_MANUAL_CTRL bit on probe (set 0 to keep autonomous mode button)\n");
++
+ /*
+  * Contains device specific data like the feature bitmap since
+  * the associated registers are not always reliable.
+@@ -612,7 +618,9 @@ static bool uniwill_writeable_reg(struct device *dev, unsigned int reg)
+ 	case EC_ADDR_RGB_BLUE:
+ 	case EC_ADDR_BIOS_OEM_2:
+ 	case EC_ADDR_KBD_STATUS:
++	case EC_ADDR_OEM_3:
+ 	case EC_ADDR_OEM_4:
++	case EC_ADDR_MODE_INDEX:
+ 	case EC_ADDR_CHARGE_CTRL:
+ 	case EC_ADDR_LIGHTBAR_BAT_CTRL:
+ 	case EC_ADDR_LIGHTBAR_BAT_RED:
+@@ -647,6 +655,7 @@ static bool uniwill_readable_reg(struct device *dev, unsigned int reg)
+ 	case EC_ADDR_LIGHTBAR_AC_GREEN:
+ 	case EC_ADDR_LIGHTBAR_AC_BLUE:
+ 	case EC_ADDR_BIOS_OEM:
++	case EC_ADDR_MANUAL_FAN_CTRL:
+ 	case EC_ADDR_PWM_1:
+ 	case EC_ADDR_PWM_2:
+ 	case EC_ADDR_SUPPORT_1:
+@@ -658,7 +667,9 @@ static bool uniwill_readable_reg(struct device *dev, unsigned int reg)
+ 	case EC_ADDR_RGB_BLUE:
+ 	case EC_ADDR_BIOS_OEM_2:
+ 	case EC_ADDR_KBD_STATUS:
++	case EC_ADDR_OEM_3:
+ 	case EC_ADDR_OEM_4:
++	case EC_ADDR_MODE_INDEX:
+ 	case EC_ADDR_CHARGE_CTRL:
+ 	case EC_ADDR_LIGHTBAR_BAT_CTRL:
+ 	case EC_ADDR_LIGHTBAR_BAT_RED:
+@@ -686,13 +697,16 @@ static bool uniwill_volatile_reg(struct device *dev, unsigned int reg)
+ 	case EC_ADDR_SECOND_FAN_RPM_1:
+ 	case EC_ADDR_SECOND_FAN_RPM_2:
+ 	case EC_ADDR_BAT_ALERT:
++	case EC_ADDR_AP_OEM:
+ 	case EC_ADDR_BIOS_OEM:
++	case EC_ADDR_MANUAL_FAN_CTRL:
+ 	case EC_ADDR_PWM_1:
+ 	case EC_ADDR_PWM_2:
+ 	case EC_ADDR_SUPPORT_1:
+ 	case EC_ADDR_SUPPORT_2:
+ 	case EC_ADDR_TRIGGER:
+ 	case EC_ADDR_SWITCH_STATUS:
++	case EC_ADDR_BIOS_OEM_2:
+ 	case EC_ADDR_KBD_STATUS:
+ 	case EC_ADDR_OEM_4:
+ 	case EC_ADDR_CHARGE_CTRL:
+@@ -1216,6 +1230,38 @@ static ssize_t usb_powershare_high_show(struct device *dev, struct device_attrib
+ 
+ static DEVICE_ATTR_RW(usb_powershare_high);
+ 
++static ssize_t ec_mode_regs_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct uniwill_data *data = dev_get_drvdata(dev);
++	unsigned int v_oem, v_fan, v_bios2, v_oem3, v_idx;
++	int ret;
++
++	ret = regmap_read(data->regmap, EC_ADDR_AP_OEM, &v_oem);
++	if (ret < 0)
++		return ret;
++
++	ret = regmap_read(data->regmap, EC_ADDR_MANUAL_FAN_CTRL, &v_fan);
++	if (ret < 0)
++		return ret;
++
++	ret = regmap_read(data->regmap, EC_ADDR_BIOS_OEM_2, &v_bios2);
++	if (ret < 0)
++		return ret;
++
++	ret = regmap_read(data->regmap, EC_ADDR_OEM_3, &v_oem3);
++	if (ret < 0)
++		return ret;
++
++	ret = regmap_read(data->regmap, EC_ADDR_MODE_INDEX, &v_idx);
++	if (ret < 0)
++		return ret;
++
++	return sysfs_emit(buf, "0x0741=0x%02x 0x0751=0x%02x 0x0782=0x%02x 0x07A5=0x%02x 0x07AB=0x%02x\n",
++			  v_oem, v_fan, v_bios2, v_oem3, v_idx);
++}
++
++static DEVICE_ATTR_RO(ec_mode_regs);
++
+ static struct attribute *uniwill_attrs[] = {
+ 	/* Keyboard-related */
+ 	&dev_attr_fn_lock.attr,
+@@ -1228,6 +1274,8 @@ static struct attribute *uniwill_attrs[] = {
+ 	&dev_attr_usb_c_power_priority.attr,
+ 	&dev_attr_ac_auto_boot.attr,
+ 	&dev_attr_usb_powershare_high.attr,
++	/* Read-only mode register diagnostics */
++	&dev_attr_ec_mode_regs.attr,
+ 	NULL
+ };
+ 
+@@ -1236,6 +1284,9 @@ static umode_t uniwill_attr_is_visible(struct kobject *kobj, struct attribute *a
+ 	struct device *dev = kobj_to_dev(kobj);
+ 	struct uniwill_data *data = dev_get_drvdata(dev);
+ 
++	if (attr == &dev_attr_ec_mode_regs.attr)
++		return attr->mode;
++
+ 	if (attr == &dev_attr_fn_lock.attr) {
+ 		if (uniwill_device_supports(data, UNIWILL_FEATURE_FN_LOCK))
+ 			return attr->mode;
+@@ -2333,7 +2384,8 @@ static void uniwill_disable_manual_control(void *context)
+ {
+ 	struct uniwill_data *data = context;
+ 
+-	regmap_clear_bits(data->regmap, EC_ADDR_AP_OEM, ENABLE_MANUAL_CTRL);
++	if (manual_control)
++		regmap_clear_bits(data->regmap, EC_ADDR_AP_OEM, ENABLE_MANUAL_CTRL);
+ }
+ 
+ static int uniwill_ec_init(struct uniwill_data *data)
+@@ -2348,6 +2400,11 @@ static int uniwill_ec_init(struct uniwill_data *data)
+ 	data->project_id = value;
+ 	dev_dbg(data->dev, "Project ID: %u\n", value);
+ 
++	if (!manual_control) {
++		dev_info(data->dev, "manual_control=0: keeping autonomous EC mode button\n");
++		return 0;
++	}
++
+ 	ret = regmap_set_bits(data->regmap, EC_ADDR_AP_OEM, ENABLE_MANUAL_CTRL);
+ 	if (ret < 0)
+ 		return ret;
+-- 
+2.55.0.windows.3
+

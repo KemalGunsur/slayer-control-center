@@ -10,10 +10,13 @@ Bu klasör, `Wer-Wolf/uniwill-laptop` sürücüsüne **GameGaraj Slayer X7T-5070
 # 1. Çekirdek başlıkları ve Clang/LLD araçlarının kurulu olduğundan emin olun
 sudo pacman -S --needed linux-cachyos-headers dkms clang lld llvm
 
-# 2. Wer-Wolf/uniwill-laptop kaynağını alın ve yamayı uygulayın
+# 2. Wer-Wolf/uniwill-laptop kaynağını alın ve yamaları uygulayın
 git clone https://github.com/Wer-Wolf/uniwill-laptop.git /tmp/uniwill-src
 cd /tmp/uniwill-src
 patch -p1 < /path/to/slayer-control-center/driver-patch/0001-platform-x86-uniwill-Add-GameGaraj-Slayer-X7T-5070.patch
+# İsteğe bağlı (Aşama 1): Fiziksel mod tuşunu otonom tutmak (manual_control=0) ve
+# salt-okunur ec_mode_regs tanısı eklemek için ikinci yamayı da uygulayın:
+patch -p1 < /path/to/slayer-control-center/driver-patch/0002-platform-x86-uniwill-Add-manual-control-param-and-ro-mode-regs.patch
 
 # 3. Clang/LLD uyumlu Makefile ve dkms.conf dosyalarını kopyalayın
 cp /path/to/slayer-control-center/driver-patch/Makefile .

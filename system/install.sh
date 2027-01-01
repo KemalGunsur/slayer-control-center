@@ -78,8 +78,9 @@ echo "==> [2/6] Çekirdek modülü yapılandırması (/etc/modules-load.d ve /et
 install -Dm644 "${SCRIPT_DIR}/etc/modules-load.d/slayer-x7t.conf" /etc/modules-load.d/slayer-x7t.conf
 install -Dm644 "${SCRIPT_DIR}/etc/modprobe.d/slayer-x7t.conf" /etc/modprobe.d/slayer-x7t.conf
 
-echo "==> [3/6] Şifresiz çalışma için udev kuralları (/etc/udev/rules.d/99-slayer-x7t.rules)"
+echo "==> [3/6] Şifresiz çalışma için udev ve Polkit kuralları"
 install -Dm644 "${SCRIPT_DIR}/etc/udev/rules.d/99-slayer-x7t.rules" /etc/udev/rules.d/99-slayer-x7t.rules
+install -Dm644 "${SCRIPT_DIR}/etc/polkit-1/rules.d/50-slayer-nvidia-powerd.rules" /etc/polkit-1/rules.d/50-slayer-nvidia-powerd.rules
 
 echo "==> [4/6] Slayer Control Center kurulumu (${INSTALL_DIR})"
 mkdir -p "${INSTALL_DIR}"
@@ -137,4 +138,3 @@ fi
 echo ""
 echo "Kurulum tamamlandı! (Python: ${PYTHON_BIN})"
 echo "Başlatmak için: slayer-control-center"
-echo "Fiziksel mod tuşu testi için: bash ${SCRIPT_DIR}/test-mod-key.sh"

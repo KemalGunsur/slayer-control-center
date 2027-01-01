@@ -14,6 +14,7 @@ echo "==> Sistem yapılandırma dosyaları kaldırılıyor..."
 rm -f /etc/modules-load.d/slayer-x7t.conf
 rm -f /etc/modprobe.d/slayer-x7t.conf
 rm -f /etc/udev/rules.d/99-slayer-x7t.rules
+rm -f /etc/polkit-1/rules.d/50-slayer-nvidia-powerd.rules
 rm -f /usr/local/bin/slayer-control-center
 rm -f /usr/share/applications/slayer-center.desktop
 rm -rf /opt/slayer-control-center

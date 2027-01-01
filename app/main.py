@@ -32,6 +32,7 @@ def _apply_config_perf(backend: HardwareBackend, cfg: AppConfig) -> tuple[bool, 
             pl2_w=int(prof["pl2_w"]),
             ctgp_offset=int(prof["ctgp_offset"]),
             os_profile=str(prof["os_profile"]),
+            dynamic_boost=bool(prof.get("dynamic_boost", True)),
         )
     return backend.apply_performance_profile(
         mode="custom",
@@ -39,6 +40,7 @@ def _apply_config_perf(backend: HardwareBackend, cfg: AppConfig) -> tuple[bool, 
         pl2_w=cfg.performance.custom_pl2_w,
         ctgp_offset=cfg.performance.custom_ctgp_offset,
         os_profile="balanced",
+        dynamic_boost=cfg.performance.custom_ctgp_offset > 0,
     )
 
 
@@ -122,9 +124,10 @@ def cycle_profile(backend: HardwareBackend, is_mock: bool) -> int:
         pass
 
     prof = FACTORY_PROFILES[next_mode]
-    tgp_w = GPU_BASE_TGP_W + int(prof["ctgp_offset"])
+    db_on = bool(prof.get("dynamic_boost", True))
+    gpu_txt = "GPU Dynamic Boost (~115 W)" if db_on else "GPU Sabit (~50 W)"
     osd_title = f"Slayer Mod: {prof['label']}"
-    osd_body = f"CPU {prof['pl1_w']}/{prof['pl2_w']} W  •  GPU {tgp_w} W"
+    osd_body = f"CPU {prof['pl1_w']}/{prof['pl2_w']} W  •  {gpu_txt}"
     if not ok:
         osd_body += " (kısmi uyarı)"
     _send_osd_notification(osd_title, osd_body)

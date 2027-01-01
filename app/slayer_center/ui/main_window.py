@@ -88,10 +88,10 @@ BATTERY_MODES: list[tuple[str, str, str]] = [
 ]
 
 PERF_MODE_BUTTONS: list[tuple[str, str, str]] = [
-    ("Ofis (45W / 50W)", "office", "CPU PL1/PL2: 45/45 W • GPU cTGP: 50 W (offset 0) • power-saver"),
-    ("Oyun (75W / 100W)", "gaming", "CPU PL1/PL2: 75/85 W • GPU cTGP: 100 W (offset 50) • balanced"),
-    ("Extreme (130W / 115W)", "extreme", "CPU PL1/PL2: 130/140 W • GPU cTGP: 115 W (offset 65) • performance"),
-    ("Özel Mod", "custom", "Fabrika Extreme tavanı içinde özel CPU PL1/PL2 ve GPU TGP limitleri"),
+    ("Ofis (45W / ~50W)", "office", "CPU PL1/PL2: 45/45 W • nvidia-powerd durdurulur (~50 W sabit) • power-saver"),
+    ("Oyun (75W / DB Açık)", "gaming", "CPU PL1/PL2: 75/85 W • nvidia-powerd aktif (Dynamic Boost ~115 W, cTGP +50) • balanced"),
+    ("Extreme (130W / DB Açık)", "extreme", "CPU PL1/PL2: 130/140 W • nvidia-powerd aktif (Dynamic Boost ~115 W, cTGP +65) • performance"),
+    ("Özel Mod", "custom", "Fabrika Extreme tavanı içinde özel CPU PL1/PL2 ve cTGP ofseti (0 = DB Kapalı, >0 = DB Açık)"),
 ]
 
 
@@ -934,6 +934,7 @@ class MainWindow(QMainWindow):
                 pl2_w=int(prof["pl2_w"]),
                 ctgp_offset=int(prof["ctgp_offset"]),
                 os_profile=str(prof["os_profile"]),
+                dynamic_boost=bool(prof.get("dynamic_boost", True)),
             )
             save_config(self._config)
             self._show_status(msg)
@@ -956,6 +957,7 @@ class MainWindow(QMainWindow):
             pl2_w=pl2,
             ctgp_offset=off,
             os_profile="balanced",
+            dynamic_boost=off > 0,
         )
         save_config(self._config)
         self._show_status(msg)
@@ -1039,22 +1041,24 @@ class MainWindow(QMainWindow):
         else:
             self._card_gpu.set_data("—", "GPU uyuyor veya nvidia-smi yok")
 
-        # GPU Güç (nvidia-smi power.limit [N/A] döndüğünde gerçek donanım ctgp_offset hedefini göster)
-        ctgp_target_w = (GPU_BASE_TGP_W + snap.ctgp_offset) if snap.ctgp_offset is not None else None
-        effective_gpu_lim = snap.gpu_power_limit_w if snap.gpu_power_limit_w is not None else ctgp_target_w
-
-        if snap.gpu_power_draw_w is not None:
-            if ctgp_target_w is not None:
-                sub = f"Hedef: {ctgp_target_w} W (cTGP +{snap.ctgp_offset}, Max 115 W)"
-            elif effective_gpu_lim and snap.gpu_power_max_w:
-                sub = f"Tavan: {effective_gpu_lim:.0f} W (Max {snap.gpu_power_max_w:.0f} W)"
-            else:
-                sub = "nvidia-smi"
-            self._card_gpu_pwr.set_data(f"{snap.gpu_power_draw_w:.1f} W", sub, "#c084fc")
-        elif effective_gpu_lim is not None:
-            self._card_gpu_pwr.set_data(f"Hedef {effective_gpu_lim:.0f} W", f"Varsayılan: {snap.gpu_power_default_w or 50:.0f} W", "#c084fc")
+        # GPU Güç (dürüst gösterim: nvidia-smi gerçek limiti + nvidia-powerd Dynamic Boost durumu + cTGP ofseti)
+        if snap.nvidia_powerd_active is True:
+            db_state = "DB Açık (~115 W)"
+        elif snap.nvidia_powerd_active is False:
+            db_state = "DB Kapalı (~50 W)"
         else:
-            self._card_gpu_pwr.set_data("—", "nvidia-smi yok")
+            db_state = "powerd: —"
+
+        ctgp_note = f"cTGP +{snap.ctgp_offset}" if snap.ctgp_offset is not None else ""
+        if snap.gpu_power_draw_w is not None:
+            if snap.gpu_power_limit_w is not None:
+                lim_part = f"Limit: {snap.gpu_power_limit_w:.0f} W"
+            else:
+                lim_part = db_state
+            sub = " • ".join(x for x in (lim_part, ctgp_note) if x)
+            self._card_gpu_pwr.set_data(f"{snap.gpu_power_draw_w:.1f} W", sub, "#c084fc")
+        else:
+            self._card_gpu_pwr.set_data("—", db_state, "#c084fc")
 
         # RAM & NVMe SSD
         ram_txt = f"%{snap.ram_util_pct}" if snap.ram_util_pct is not None else "—"
@@ -1088,16 +1092,12 @@ class MainWindow(QMainWindow):
         self._btn_hz_180.setChecked(hz == 180)
 
         epp = snap.cpu_epp or "bilinmiyor"
-        if ctgp_target_w is not None:
-            gpu_lim_txt = f"{ctgp_target_w} W (cTGP +{snap.ctgp_offset})"
-        elif snap.gpu_power_limit_w is not None:
-            gpu_lim_txt = f"{snap.gpu_power_limit_w:.0f} W"
-        elif snap.gpu_power_max_w is not None:
-            gpu_lim_txt = f"Max {snap.gpu_power_max_w:.0f} W"
+        if snap.gpu_power_limit_w is not None:
+            gpu_lim_txt = f"{snap.gpu_power_limit_w:.0f} W ({db_state})"
         else:
-            gpu_lim_txt = "N/A"
+            gpu_lim_txt = f"{db_state}" + (f" • {ctgp_note}" if ctgp_note else "")
         rapl_txt = f"PL1/PL2: {snap.cpu_pl1_w}/{snap.cpu_pl2_w} W" if (snap.cpu_pl1_w and snap.cpu_pl2_w) else f"EPP: {epp}"
-        self._lbl_epp_gpu_limit.setText(f"{rapl_txt}  |  GPU Hedef: {gpu_lim_txt}  |  {snap.gpu_mode_detected}")
+        self._lbl_epp_gpu_limit.setText(f"{rapl_txt}  |  GPU: {gpu_lim_txt}  |  {snap.gpu_mode_detected}")
 
         if snap.platform_profile and snap.platform_profile_choices:
             self._lbl_power_info.setText(f"ACPI platform_profile aktif: {snap.platform_profile}")

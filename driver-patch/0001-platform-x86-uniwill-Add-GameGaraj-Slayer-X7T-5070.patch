@@ -1,32 +1,18 @@
+From 6a6362cb6413f77a29c199ae168dd01753bc3a74 Mon Sep 17 00:00:00 2001
 From: Slayer X7T Linux Contributors <slayer-x7t@users.noreply.github.com>
-Subject: [PATCH] platform/x86: uniwill: Add support for GameGaraj Slayer X7T-5070
+Date: Fri, 1 Jan 2027 12:34:03 +0300
+Subject: [PATCH] platform/x86: uniwill: Add support for GameGaraj Slayer
+ X7T-5070
 
-Add a DMI entry for the GameGaraj Slayer X7T-5070 (Intel i7-14650HX,
-NVIDIA GeForce RTX 5070 Laptop GPU 115W, AIstone/Uniwill ODM).
-
-Because the BIOS reports a generic board_name ("Standard"), matching is
-strictly performed using the sys_vendor + product_name + product_sku
-triplet ("GAME GARAJ" / "SLAYER X7T-5070" / "X7T V1").
-
-Verified interfaces on Linux 7.3+ (CachyOS):
-- Multicolor RGB keyboard backlight (0-50 per channel, brightness 0-4)
-- Multicolor status LED (max_brightness 200)
-- Hwmon CPU/GPU temperatures and Main/Secondary fan RPM sensors
-- Battery charging profiles via charge_types (Trickle, Standard, Long_Life)
-- WMI hotkeys via INOU0000:00
-
-Battery charge_control_end_threshold is intentionally NOT enabled.
-
-Signed-off-by: Slayer X7T Linux Contributors <slayer-x7t@users.noreply.github.com>
 ---
- uniwill-acpi.c | 30 ++++++++++++++++++++++++++++++
- 1 file changed, 30 insertions(+)
+ uniwill-acpi.c | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
 
 diff --git a/uniwill-acpi.c b/uniwill-acpi.c
-index 1111111..2222222 100644
+index f62d59f..34b10fd 100644
 --- a/uniwill-acpi.c
 +++ b/uniwill-acpi.c
-@@ -3114,7 +3114,37 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
+@@ -3066,7 +3066,36 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
  	.kbd_led_max_brightness = 2,
  };
  
@@ -64,4 +50,5 @@ index 1111111..2222222 100644
  		.ident = "AiStone X4SP4NAL",
  		.matches = {
 -- 
-2.47.0
+2.55.0.windows.3
+

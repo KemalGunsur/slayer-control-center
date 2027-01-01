@@ -99,6 +99,7 @@ class TelemetrySnapshot:
     cpu_pl1_w: int | None = None
     cpu_pl2_w: int | None = None
     ctgp_offset: int | None = None
+    nvidia_powerd_active: bool | None = None
     panel_refresh_hz: int | None = None
     panel_refresh_choices: list[int] | None = None
 
@@ -149,6 +150,12 @@ class HardwareBackend:
     def write_ctgp_offset(self, offset_w: int) -> tuple[bool, str]:
         raise NotImplementedError
 
+    def read_nvidia_powerd_active(self) -> bool | None:
+        raise NotImplementedError
+
+    def set_nvidia_powerd(self, enabled: bool) -> tuple[bool, str]:
+        raise NotImplementedError
+
     def apply_performance_profile(
         self,
         *,
@@ -157,10 +164,11 @@ class HardwareBackend:
         pl2_w: int,
         ctgp_offset: int,
         os_profile: str | None = None,
+        dynamic_boost: bool | None = None,
     ) -> tuple[bool, str]:
-        """Güvenli sınırlar içinde OS profili + CPU PL1/PL2 + GPU cTGP ofsetini uygular.
+        """Güvenli sınırlar içinde OS profili + CPU PL1/PL2 + GPU cTGP + nvidia-powerd uygular.
 
-        Herhangi bir sysfs dosyası eksik veya yazma izni yoksa çökmeden uyarı döndürür.
+        Herhangi bir sysfs dosyası veya servis eksik/izinsizse çökmeden uyarı döndürür.
         """
         clamped_pl1 = max(MIN_CPU_PL_W, min(MAX_CPU_PL1_W, int(pl1_w)))
         clamped_pl2 = max(clamped_pl1, min(MAX_CPU_PL2_W, int(pl2_w)))
@@ -180,10 +188,16 @@ class HardwareBackend:
         if not ok_ctgp:
             warnings.append(f"GPU cTGP: {msg_ctgp}")
 
-        tgp_w = GPU_BASE_TGP_W + clamped_ctgp
+        msg_powerd = "değiştirilmedi"
+        if dynamic_boost is not None:
+            ok_pd, msg_powerd = self.set_nvidia_powerd(dynamic_boost)
+            if not ok_pd:
+                warnings.append(f"nvidia-powerd: {msg_powerd}")
+
+        db_txt = "Dynamic Boost Açık (~115 W)" if dynamic_boost else ("Dynamic Boost Kapalı (~50 W)" if dynamic_boost is False else f"cTGP +{clamped_ctgp}")
         label = str(FACTORY_PROFILES.get(mode, {}).get("label", "Özel Mod"))
-        summary = f"{label}: CPU {clamped_pl1}/{clamped_pl2} W, GPU {tgp_w} W (cTGP +{clamped_ctgp})"
-        print(f"[slayer-hw] {summary} | RAPL={msg_rapl} | cTGP={msg_ctgp}", flush=True)
+        summary = f"{label}: CPU {clamped_pl1}/{clamped_pl2} W, {db_txt}"
+        print(f"[slayer-hw] {summary} | RAPL={msg_rapl} | cTGP={msg_ctgp} | powerd={msg_powerd}", flush=True)
         if warnings:
             print(f"[slayer-hw] UYARI: {'; '.join(warnings)}", flush=True)
             return False, f"{summary} | Uyarı: {'; '.join(warnings)}"
@@ -508,6 +522,8 @@ class SysfsBackend(HardwareBackend):
         if ctgp_raw and ctgp_raw.isdigit():
             snap.ctgp_offset = int(ctgp_raw)
 
+        snap.nvidia_powerd_active = self.read_nvidia_powerd_active()
+
         if PLATFORM_PROFILE_PATH.exists():
             snap.platform_profile = _read_text(PLATFORM_PROFILE_PATH)
             choices = _read_text(PLATFORM_PROFILE_CHOICES_PATH)
@@ -668,6 +684,45 @@ class SysfsBackend(HardwareBackend):
             return False, f"Yazılan +{clamped} W ama geri okunan +{rb_val} W (EC/nvidia-powerd geri çevirmiş olabilir)"
         return True, f"Doğrulandı +{rb_val} W ({GPU_BASE_TGP_W + rb_val} W)"
 
+    def read_nvidia_powerd_active(self) -> bool | None:
+        if shutil.which("systemctl") is None:
+            return None
+        try:
+            proc = subprocess.run(
+                ["systemctl", "is-active", "nvidia-powerd.service"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            state = proc.stdout.strip()
+            if state == "active":
+                return True
+            if state in {"inactive", "deactivating", "failed"}:
+                return False
+            return None
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def set_nvidia_powerd(self, enabled: bool) -> tuple[bool, str]:
+        if shutil.which("systemctl") is None:
+            return False, "systemctl bulunamadı"
+        action = "start" if enabled else "stop"
+        try:
+            proc = subprocess.run(
+                ["systemctl", "--no-ask-password", action, "nvidia-powerd.service"],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True, "aktif (~115 W Dynamic Boost)" if enabled else "durduruldu (~50 W sabit)"
+            err = proc.stderr.strip() or f"systemctl {action} başarısız (Polkit kuralını kontrol edin)"
+            return False, err
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, str(exc)
+
     def write_panel_refresh_rate(self, hz: int) -> tuple[bool, str]:
         if shutil.which("kscreen-doctor") is None:
             return False, "kscreen-doctor bulunamadı (KDE Plasma 6 gerektirir)"
@@ -756,6 +811,7 @@ class MockBackend(HardwareBackend):
         self._cpu_pl1_w: int = 75
         self._cpu_pl2_w: int = 85
         self._ctgp_offset: int = 50
+        self._nvidia_powerd_active: bool = True
         self._panel_hz: int = 180
         self._switches: dict[str, bool] = {
             "fn_lock": False,
@@ -793,7 +849,7 @@ class MockBackend(HardwareBackend):
             gpu_name="NVIDIA GeForce RTX 5070 Laptop GPU (Mock)",
             gpu_temp_nv_c=round(gpu_temp + 1.0, 1),
             gpu_power_draw_w=gpu_draw,
-            gpu_power_limit_w=float(GPU_BASE_TGP_W + self._ctgp_offset),
+            gpu_power_limit_w=115.0 if self._nvidia_powerd_active else 50.0,
             gpu_power_max_w=115.0,
             gpu_power_default_w=50.0,
             gpu_util_pct=gpu_util,
@@ -810,6 +866,7 @@ class MockBackend(HardwareBackend):
             cpu_pl1_w=self._cpu_pl1_w,
             cpu_pl2_w=self._cpu_pl2_w,
             ctgp_offset=self._ctgp_offset,
+            nvidia_powerd_active=self._nvidia_powerd_active,
             panel_refresh_hz=self._panel_hz,
             panel_refresh_choices=[60, 180],
         )
@@ -874,6 +931,13 @@ class MockBackend(HardwareBackend):
     def write_ctgp_offset(self, offset_w: int) -> tuple[bool, str]:
         self._ctgp_offset = max(MIN_CTGP_OFFSET, min(MAX_CTGP_OFFSET, int(offset_w)))
         return True, f"Mock ctgp_offset = {self._ctgp_offset} ({GPU_BASE_TGP_W + self._ctgp_offset} W)"
+
+    def read_nvidia_powerd_active(self) -> bool | None:
+        return self._nvidia_powerd_active
+
+    def set_nvidia_powerd(self, enabled: bool) -> tuple[bool, str]:
+        self._nvidia_powerd_active = bool(enabled)
+        return True, "Mock aktif (~115 W Dynamic Boost)" if enabled else "Mock durduruldu (~50 W sabit)"
 
     def read_panel_refresh(self) -> tuple[int | None, list[int] | None]:
         return self._panel_hz, [60, 180]

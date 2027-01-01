@@ -23,28 +23,31 @@ GPU_BASE_TGP_W = 50
 MIN_CTGP_OFFSET = 0
 MAX_CTGP_OFFSET = 65  # 50 W + 65 W = 115 W max TGP
 
-# Windows fabrika JSON dosyalarından doğrulanmış profiller
+# Windows fabrika JSON dosyalarından doğrulanmış profiller + Linux nvidia-powerd Dynamic Boost durumu
 FACTORY_PROFILES: dict[str, dict[str, object]] = {
     "office": {
         "label": "Ofis Modu",
         "os_profile": "power-saver",
         "pl1_w": 45,
         "pl2_w": 45,
-        "ctgp_offset": 0,  # 50 W
+        "ctgp_offset": 0,
+        "dynamic_boost": False,  # nvidia-powerd durdurulur (~50 W sabit)
     },
     "gaming": {
         "label": "Oyun Modu",
         "os_profile": "balanced",
         "pl1_w": 75,
         "pl2_w": 85,
-        "ctgp_offset": 50,  # 100 W
+        "ctgp_offset": 50,
+        "dynamic_boost": True,  # nvidia-powerd başlatılır (Dynamic Boost aktif, 100-115 W)
     },
     "extreme": {
         "label": "Extreme / Turbo",
         "os_profile": "performance",
         "pl1_w": 130,
         "pl2_w": 140,
-        "ctgp_offset": 65,  # 115 W
+        "ctgp_offset": 65,
+        "dynamic_boost": True,  # nvidia-powerd başlatılır (Dynamic Boost aktif, ~115 W)
     },
 }
 
