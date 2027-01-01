@@ -10,8 +10,7 @@
 ## Özellikler
 - **Gösterge Paneli:** Canlı CPU/GPU sıcaklık & kullanım %, RTX 5070 güç (W/tavan) & MHz, RAM %, NVMe SSD sıcaklığı, Main/Secondary fan RPM, pil durumu ve GPU modu / panel Hz.
 - **Klavye RGB & Durum LED'i:** Tam renk çarkı, hazır profiller, 100–200 ms EC hız sınırlı efektler, etkileşimle (interrupt) geri açılan otomatik kapanma zamanlayıcısı ve varsayılan kapalı *Durum LED'i (Deneysel)*.
-- **Fabrika Güç Profilleri & Özel Mod:** Ofis (`45/45 W • 50 W`), Oyun (`75/85 W • 100 W`), Extreme (`130/140 W • 115 W`) ve fabrika tavanına kilitli Özel Mod (`Intel RAPL` + `uniwill ctgp_offset` + `powerprofilesctl`).
-- **Fiziksel Mod Tuşu (`F14`):** `slayer-control-center --cycle-profile` ile `Ofis → Oyun → Extreme` döngüsü ve OSD bildirimi.
+- **Donanım Güç Profilleri (`platform_profile` / EC `0x0751`) & Özel Mod:** DKMS yamalı `uniwill-laptop` (`manual_control=0`) ile fiziksel mod tuşu otonom (Yeşil / Mavi / Mor) çalışmaya devam eder; uygulama `/sys/firmware/acpi/platform_profile` (`low-power` / `balanced` / `performance`) üzerinden aktif modu canlı okur ve doğrudan değiştirir. Stok çekirdeklerde `Intel RAPL` + `nvidia-powerd` + `powerprofilesctl` yedek yolu çalışır.
 - **Pil, Panel & Donanım Anahtarları:** `Standard` / `Long_Life` / `Trickle` pil koruması, `60/180 Hz` panel geçişi, onaylı UEFI/MUX kısayolu, `fn_lock`, `super_key_enable`, `touchpad_toggle_enable`, `usb_powershare_high`, `ac_auto_boot` ve `usb_c_power_priority`.
 
 ## Klasör Yapısı

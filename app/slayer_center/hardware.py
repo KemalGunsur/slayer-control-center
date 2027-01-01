@@ -165,8 +165,9 @@ class HardwareBackend:
         ctgp_offset: int,
         os_profile: str | None = None,
         dynamic_boost: bool | None = None,
+        platform_profile: str | None = None,
     ) -> tuple[bool, str]:
-        """Güvenli sınırlar içinde OS profili + CPU PL1/PL2 + GPU cTGP + nvidia-powerd uygular.
+        """Donanım platform_profile (0x0751) + güvenli sınırlar içinde RAPL/cTGP/powerd uygular.
 
         Herhangi bir sysfs dosyası veya servis eksik/izinsizse çökmeden uyarı döndürür.
         """
@@ -175,6 +176,25 @@ class HardwareBackend:
         clamped_ctgp = max(MIN_CTGP_OFFSET, min(MAX_CTGP_OFFSET, int(ctgp_offset)))
 
         warnings: list[str] = []
+
+        # 1) Birincil donanım yolu: /sys/firmware/acpi/platform_profile (EC 0x0751)
+        msg_pp = "mevcut değil"
+        if platform_profile:
+            ok_pp, msg_pp = self.write_platform_profile(platform_profile)
+            if ok_pp:
+                # Donanım modu (LED + fan + güç) doğrudan EC tarafından uygulandı
+                if os_profile:
+                    self.write_os_power_profile(os_profile)
+                if dynamic_boost is not None:
+                    self.set_nvidia_powerd(dynamic_boost)
+                label = str(FACTORY_PROFILES.get(mode, {}).get("label", "Özel Mod"))
+                summary = f"{label} uygulandı (platform_profile={platform_profile})"
+                print(f"[slayer-hw] {summary} | {msg_pp}", flush=True)
+                return True, summary
+            elif "mevcut değil" not in msg_pp:
+                warnings.append(f"platform_profile: {msg_pp}")
+
+        # 2) Yedek / Özel Mod yolu: OS profili + Intel RAPL + cTGP + nvidia-powerd
         if os_profile:
             ok_os, msg_os = self.write_os_power_profile(os_profile)
             if not ok_os:
@@ -197,7 +217,7 @@ class HardwareBackend:
         db_txt = "Dynamic Boost Açık (~115 W)" if dynamic_boost else ("Dynamic Boost Kapalı (~50 W)" if dynamic_boost is False else f"cTGP +{clamped_ctgp}")
         label = str(FACTORY_PROFILES.get(mode, {}).get("label", "Özel Mod"))
         summary = f"{label}: CPU {clamped_pl1}/{clamped_pl2} W, {db_txt}"
-        print(f"[slayer-hw] {summary} | RAPL={msg_rapl} | cTGP={msg_ctgp} | powerd={msg_powerd}", flush=True)
+        print(f"[slayer-hw] {summary} | PP={msg_pp} | RAPL={msg_rapl} | cTGP={msg_ctgp} | powerd={msg_powerd}", flush=True)
         if warnings:
             print(f"[slayer-hw] UYARI: {'; '.join(warnings)}", flush=True)
             return False, f"{summary} | Uyarı: {'; '.join(warnings)}"
@@ -624,7 +644,13 @@ class SysfsBackend(HardwareBackend):
     def write_platform_profile(self, profile: str) -> tuple[bool, str]:
         if not PLATFORM_PROFILE_PATH.exists():
             return False, "platform_profile arayüzü bu sistemde mevcut değil"
-        return _write_text(PLATFORM_PROFILE_PATH, f"{profile}\n")
+        ok, msg = _write_text(PLATFORM_PROFILE_PATH, f"{profile}\n")
+        if not ok:
+            return False, msg
+        rb = _read_text(PLATFORM_PROFILE_PATH)
+        if rb != profile:
+            return False, f"Yazılan '{profile}' ama geri okunan '{rb}'"
+        return True, f"Doğrulandı: {rb}"
 
     def write_os_power_profile(self, profile: str) -> tuple[bool, str]:
         if profile not in VALID_POWER_PROFILES:
@@ -808,6 +834,7 @@ class MockBackend(HardwareBackend):
         self._status_brightness: int = 0
         self._charge_type: str = "Standard"
         self._os_power_profile: str = "balanced"
+        self._platform_profile: str = "balanced"
         self._cpu_pl1_w: int = 75
         self._cpu_pl2_w: int = 85
         self._ctgp_offset: int = 50
@@ -860,8 +887,8 @@ class MockBackend(HardwareBackend):
             battery_status="Not charging" if self._charge_type == "Trickle" else "Charging",
             battery_current_ma=0.0 if self._charge_type == "Trickle" else 1420.0,
             cpu_epp=epp_map.get(self._os_power_profile, "performance"),
-            platform_profile=None,
-            platform_profile_choices=None,
+            platform_profile=self._platform_profile,
+            platform_profile_choices=["low-power", "balanced", "performance"],
             os_power_profile=self._os_power_profile,
             cpu_pl1_w=self._cpu_pl1_w,
             cpu_pl2_w=self._cpu_pl2_w,
@@ -915,7 +942,16 @@ class MockBackend(HardwareBackend):
         return True, f"Mock BAT0/charge_types = {mode}"
 
     def write_platform_profile(self, profile: str) -> tuple[bool, str]:
-        return False, "platform_profile mevcut değil (X7T-5070 gerçek donanım simülasyonu)"
+        if profile not in ("low-power", "balanced", "performance"):
+            return False, f"Geçersiz platform_profile: {profile}"
+        self._platform_profile = profile
+        if profile == "low-power":
+            self._cpu_pl1_w, self._cpu_pl2_w, self._ctgp_offset, self._nvidia_powerd_active = 45, 45, 0, False
+        elif profile == "balanced":
+            self._cpu_pl1_w, self._cpu_pl2_w, self._ctgp_offset, self._nvidia_powerd_active = 75, 85, 50, True
+        elif profile == "performance":
+            self._cpu_pl1_w, self._cpu_pl2_w, self._ctgp_offset, self._nvidia_powerd_active = 130, 140, 65, True
+        return True, f"Mock platform_profile = {profile}"
 
     def write_os_power_profile(self, profile: str) -> tuple[bool, str]:
         if profile not in VALID_POWER_PROFILES:

@@ -32,10 +32,9 @@ echo ""
 echo "============================================================"
 echo "  KURULUM TAMAMLANDI!"
 echo "  - Uygulamayı açmak için : slayer-control-center"
-echo "  - Fiziksel mod tuşu (F14) için KDE Sistem Ayarları ->"
-echo "    Kısayollar -> Yeni Komut:"
-echo "      Komut   : slayer-control-center --cycle-profile"
-echo "      Kısayol : F14"
+echo "  - Fiziksel mod tuşu (Yeşil / Mavi / Mor) EC üzerinde"
+echo "    otonom çalışır ve uygulama ile platform_profile"
+echo "    üzerinden canlı senkronize olur."
 echo "============================================================"
 
 read -r -p "Slayer Control Center şimdi başlatılsın mı? [E/h]: " ans

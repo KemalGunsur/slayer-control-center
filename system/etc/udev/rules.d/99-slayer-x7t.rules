@@ -45,3 +45,8 @@ ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="INOU0000:*", TEST=="/sys%p
 ACTION=="add|change", SUBSYSTEM=="powercap", KERNEL=="intel-rapl:0", TEST=="/sys%p/constraint_0_power_limit_uw", \
     RUN+="/usr/bin/chgrp wheel /sys%p/constraint_0_power_limit_uw /sys%p/constraint_1_power_limit_uw", \
     RUN+="/usr/bin/chmod 0664 /sys%p/constraint_0_power_limit_uw /sys%p/constraint_1_power_limit_uw"
+
+# 5. Donanım platform_profile (EC 0x0751: low-power / balanced / performance)
+ACTION=="add|change", SUBSYSTEM=="platform-profile", \
+    RUN+="/usr/bin/chgrp wheel /sys%p/profile /sys/firmware/acpi/platform_profile", \
+    RUN+="/usr/bin/chmod 0664 /sys%p/profile /sys/firmware/acpi/platform_profile"

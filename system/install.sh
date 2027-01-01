@@ -15,6 +15,10 @@ INSTALL_DIR="/opt/slayer-control-center"
 VENV_DIR="${INSTALL_DIR}/.venv"
 TARGET_USER="${SUDO_USER:-}"
 PYTHON_BIN="/usr/bin/python3"
+KVER="$(uname -r)"
+DKMS_NAME="uniwill-laptop-slayer-x7t"
+DKMS_VER="0.1.0"
+DKMS_INSTALLED=0
 
 is_live_usb() {
     [[ -d /run/archiso ]] || [[ "${TARGET_USER}" == "liveuser" ]] || grep -q "archisobasedir=" /proc/cmdline 2>/dev/null
@@ -32,7 +36,62 @@ setup_isolated_venv() {
     echo "    -> İzole PySide6 kurulumu tamamlandı."
 }
 
-echo "==> [1/6] PySide6 / Qt6 uyumluluk kontrolü"
+install_dkms_driver() {
+    echo "==> [2/7] DKMS sürücü yaması kontrolü (0x0751 platform_profile + manual_control=0)"
+    local missing_tools=()
+    for cmd in git patch make dkms clang lld llvm-ar; do
+        if ! command -v "${cmd}" >/dev/null 2>&1; then
+            missing_tools+=("${cmd}")
+        fi
+    done
+
+    if [[ ! -d "/lib/modules/${KVER}/build" ]]; then
+        echo "    [UYARI] Çalışan çekirdek (${KVER}) için /lib/modules/${KVER}/build bulunamadı!"
+        echo "            Yüklü linux-cachyos-headers sürümü çalışan çekirdekten farklı veya eksik olabilir."
+        echo "            (Çözüm: 'sudo pacman -Syu && sudo pacman -S --needed linux-cachyos-headers dkms patch make clang lld llvm' sonrası yeniden başlatın.)"
+        echo "            DKMS kurulumu atlanıyor; stok çekirdek 'force=1' yedek modunda devam edilecek."
+        return 0
+    fi
+
+    if [[ ${#missing_tools[@]} -gt 0 ]]; then
+        echo "    [UYARI] DKMS derlemesi için eksik araçlar: ${missing_tools[*]}"
+        echo "            Kurmak için: sudo pacman -S --needed git patch make dkms clang lld llvm"
+        echo "            DKMS kurulumu atlanıyor; stok çekirdek 'force=1' yedek modunda devam edilecek."
+        return 0
+    fi
+
+    local src_dir="/usr/src/${DKMS_NAME}-${DKMS_VER}"
+    local tmp_clone="/tmp/uniwill-dkms-src"
+    rm -rf "${tmp_clone}"
+    if ! git clone --depth 1 https://github.com/Wer-Wolf/uniwill-laptop.git "${tmp_clone}"; then
+        echo "    [UYARI] Wer-Wolf/uniwill-laptop indirilemedi; DKMS atlanıyor."
+        return 0
+    fi
+
+    pushd "${tmp_clone}" >/dev/null
+    patch -p1 < "${REPO_ROOT}/driver-patch/0001-platform-x86-uniwill-Add-GameGaraj-Slayer-X7T-5070.patch"
+    patch -p1 < "${REPO_ROOT}/driver-patch/0002-platform-x86-uniwill-Add-manual-control-param-and-ro-mode-regs.patch"
+    popd >/dev/null
+
+    dkms remove -m "${DKMS_NAME}" -v "${DKMS_VER}" --all >/dev/null 2>&1 || true
+    rm -rf "${src_dir}"
+    mkdir -p "${src_dir}"
+    cp "${tmp_clone}/uniwill-acpi.c" "${tmp_clone}/uniwill-wmi.c" "${tmp_clone}/uniwill-wmi.h" "${src_dir}/"
+    cp "${REPO_ROOT}/driver-patch/Makefile" "${REPO_ROOT}/driver-patch/dkms.conf" "${src_dir}/"
+    rm -rf "${tmp_clone}"
+
+    if dkms add -m "${DKMS_NAME}" -v "${DKMS_VER}" && \
+       dkms build -m "${DKMS_NAME}" -v "${DKMS_VER}" -k "${KVER}" && \
+       dkms install -m "${DKMS_NAME}" -v "${DKMS_VER}" -k "${KVER}"; then
+        DKMS_INSTALLED=1
+        depmod -a "${KVER}"
+        echo "    [OK] DKMS sürücüsü (${KVER}) başarıyla kuruldu."
+    else
+        echo "    [UYARI] DKMS derlemesi başarısız oldu; stok çekirdek 'force=1' yedek modunda devam edilecek."
+    fi
+}
+
+echo "==> [1/7] PySide6 / Qt6 uyumluluk kontrolü"
 if python3 -c "import PySide6.QtWidgets, PySide6.QtNetwork" 2>/dev/null; then
     echo "    Sistem PySide6 zaten kurulu ve sağlıklı çalışıyor."
     PYTHON_BIN="/usr/bin/python3"
@@ -41,23 +100,17 @@ else
     REPO_PYSIDE="$(pacman -Si pyside6 2>/dev/null | awk '/^Version/{print $3; exit}' | cut -d. -f1-2 || true)"
 
     if is_live_usb; then
-        echo "    [UYARI] Live USB ortamı algılandı!"
-        echo "    Sistem Qt6 kütüphanelerini bozmamak için 'pacman -S pyside6' ATLANIYOR."
+        echo "    [UYARI] Live USB ortamı algılandı — sistem Qt6'sını korumak için izole venv kuruluyor."
         setup_isolated_venv
     elif [[ -n "${INSTALLED_QT6}" && -n "${REPO_PYSIDE}" && "${INSTALLED_QT6}" != "${REPO_PYSIDE}" ]]; then
-        echo "    [UYARI] Qt6 sürüm uyumsuzluğu tespit edildi!"
-        echo "            Yüklü qt6-base : ${INSTALLED_QT6}"
-        echo "            Depo pyside6   : ${REPO_PYSIDE}"
-        echo "    Kısmi güncelleme KDE/Dolphin'i bozabileceği için sistem paketi kurulmayacak."
-        echo "    (İsterseniz önce 'sudo pacman -Syu' ile tam sistem güncellemesi yapabilirsiniz.)"
+        echo "    [UYARI] Qt6 sürüm uyumsuzluğu (qt6-base=${INSTALLED_QT6} vs pyside6=${REPO_PYSIDE}) — izole venv kuruluyor."
         setup_isolated_venv
     elif [[ -z "${REPO_PYSIDE}" ]]; then
-        echo "    [UYARI] Yerel pacman veritabanında pyside6 sürümü okunamadı."
-        echo "    Güvenlik için izole venv kullanılıyor (kısmi -Sy güncellemesi yapılmaz)."
+        echo "    [UYARI] Yerel pacman veritabanında pyside6 sürümü okunamadı — izole venv kuruluyor."
         setup_isolated_venv
     else
         echo "    qt6-base (${INSTALLED_QT6}) ile pyside6 (${REPO_PYSIDE}) uyumlu görünüyor."
-        echo "    [1] Sistem paketi kur (pacman -S --needed pyside6 — tam güncel sistemler için)"
+        echo "    [1] Sistem paketi kur (pacman -S --needed pyside6)"
         echo "    [2] İzole Python venv kur (Önerilen — sistem Qt6'sına dokunmaz)"
         read -r -p "    Seçiminiz [2]: " choice || choice="2"
         if [[ "${choice:-2}" == "1" ]]; then
@@ -65,7 +118,6 @@ else
             if python3 -c "import PySide6.QtWidgets, PySide6.QtNetwork" 2>/dev/null; then
                 PYTHON_BIN="/usr/bin/python3"
             else
-                echo "    [UYARI] Sistem PySide6 içe aktarılamadı, izole venv'e geçiliyor..."
                 setup_isolated_venv
             fi
         else
@@ -74,15 +126,24 @@ else
     fi
 fi
 
-echo "==> [2/6] Çekirdek modülü yapılandırması (/etc/modules-load.d ve /etc/modprobe.d)"
-install -Dm644 "${SCRIPT_DIR}/etc/modules-load.d/slayer-x7t.conf" /etc/modules-load.d/slayer-x7t.conf
-install -Dm644 "${SCRIPT_DIR}/etc/modprobe.d/slayer-x7t.conf" /etc/modprobe.d/slayer-x7t.conf
+install_dkms_driver
 
-echo "==> [3/6] Şifresiz çalışma için udev ve Polkit kuralları"
+echo "==> [3/7] Çekirdek modülü yapılandırması (/etc/modules-load.d ve /etc/modprobe.d)"
+install -Dm644 "${SCRIPT_DIR}/etc/modules-load.d/slayer-x7t.conf" /etc/modules-load.d/slayer-x7t.conf
+if [[ "${DKMS_INSTALLED}" -eq 1 ]]; then
+    install -Dm644 "${SCRIPT_DIR}/etc/modprobe.d/slayer-x7t.conf" /etc/modprobe.d/slayer-x7t.conf
+else
+    # Stok çekirdek yedek yapılandırması
+    printf "# Stok çekirdek yedek ayarı (DKMS kurulmadığı için force=1)\noptions uniwill-laptop force=1\n" \
+        > /etc/modprobe.d/slayer-x7t.conf
+    chmod 644 /etc/modprobe.d/slayer-x7t.conf
+fi
+
+echo "==> [4/7] Şifresiz çalışma için udev ve Polkit kuralları"
 install -Dm644 "${SCRIPT_DIR}/etc/udev/rules.d/99-slayer-x7t.rules" /etc/udev/rules.d/99-slayer-x7t.rules
 install -Dm644 "${SCRIPT_DIR}/etc/polkit-1/rules.d/50-slayer-nvidia-powerd.rules" /etc/polkit-1/rules.d/50-slayer-nvidia-powerd.rules
 
-echo "==> [4/6] Slayer Control Center kurulumu (${INSTALL_DIR})"
+echo "==> [5/7] Slayer Control Center kurulumu (${INSTALL_DIR})"
 mkdir -p "${INSTALL_DIR}"
 rm -rf "${INSTALL_DIR}/app"
 cp -r "${REPO_ROOT}/app" "${INSTALL_DIR}/app"
@@ -98,14 +159,19 @@ sed "s|^Exec=.*|Exec=/usr/local/bin/slayer-control-center|" \
     "${REPO_ROOT}/app/systemd/slayer-center.desktop" > /usr/share/applications/slayer-center.desktop
 chmod 644 /usr/share/applications/slayer-center.desktop
 
-echo "==> [5/6] Modül yükleme ve udev kurallarını tetikleme"
-if ! lsmod | grep -q '^uniwill_laptop'; then
-    modprobe uniwill-laptop force=1 || echo "    Uyarı: modprobe başarısız oldu (yeniden başlatma gerekebilir)."
+echo "==> [6/7] Modülü modprobe ile yükleme ve udev kurallarını tetikleme"
+modprobe -r uniwill-laptop 2>/dev/null || true
+if ! modprobe uniwill-laptop; then
+    echo "    Uyarı: modprobe uniwill-laptop başarısız oldu (yeniden başlatma gerekebilir)."
 fi
 udevadm control --reload-rules
-udevadm trigger --subsystem-match=leds --subsystem-match=power_supply --subsystem-match=platform --subsystem-match=powercap
+udevadm trigger --subsystem-match=leds --subsystem-match=power_supply --subsystem-match=platform --subsystem-match=powercap --subsystem-match=platform-profile
+if [[ -e /sys/firmware/acpi/platform_profile ]]; then
+    chgrp wheel /sys/firmware/acpi/platform_profile || true
+    chmod 0664 /sys/firmware/acpi/platform_profile || true
+fi
 
-echo "==> [6/6] Oturum açılışında ayar geri yükleme servisi (systemd --user)"
+echo "==> [7/7] Oturum açılışında ayar geri yükleme servisi (systemd --user)"
 if [[ -n "${TARGET_USER}" && "${TARGET_USER}" != "root" ]]; then
     TARGET_HOME="$(getent passwd "${TARGET_USER}" | cut -d: -f6)"
     USER_UNIT_DIR="${TARGET_HOME}/.config/systemd/user"
@@ -136,5 +202,5 @@ if ! is_live_usb && command -v systemctl >/dev/null 2>&1; then
 fi
 
 echo ""
-echo "Kurulum tamamlandı! (Python: ${PYTHON_BIN})"
+echo "Kurulum tamamlandı! (Python: ${PYTHON_BIN} | DKMS: ${DKMS_INSTALLED})"
 echo "Başlatmak için: slayer-control-center"

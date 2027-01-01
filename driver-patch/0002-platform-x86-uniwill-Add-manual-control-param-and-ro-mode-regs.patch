@@ -1,18 +1,36 @@
-From 8d88d55668661e615c694a69e0f971c2c1364d69 Mon Sep 17 00:00:00 2001
+From 2d3223fc00984bd1884ff76855bb4cc82a7164ed Mon Sep 17 00:00:00 2001
 From: Slayer X7T Linux Contributors <slayer-x7t@users.noreply.github.com>
-Date: Fri, 1 Jan 2027 12:34:03 +0300
-Subject: [PATCH] platform/x86: uniwill: Add manual_control param and read-only
- ec_mode_regs
+Date: Fri, 1 Jan 2027 10:23:20 +0300
+Subject: [PATCH] platform/x86: uniwill: Add 0x0751 platform_profile and
+ default autonomous mode button
 
 ---
- uniwill-acpi.c | 59 +++++++++++++++++++++++++++++++++++++++++++++++++-
- 1 file changed, 58 insertions(+), 1 deletion(-)
+ uniwill-acpi.c | 149 ++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 148 insertions(+), 1 deletion(-)
 
 diff --git a/uniwill-acpi.c b/uniwill-acpi.c
-index 34b10fd..54cda88 100644
+index 34b10fd..b3b5b66 100644
 --- a/uniwill-acpi.c
 +++ b/uniwill-acpi.c
-@@ -292,6 +292,8 @@
+@@ -39,6 +39,7 @@
+ #include <linux/mutex.h>
+ #include <linux/notifier.h>
+ #include <linux/platform_device.h>
++#include <linux/platform_profile.h>
+ #include <linux/pm.h>
+ #include <linux/printk.h>
+ #include <linux/regmap.h>
+@@ -185,6 +186,9 @@
+ #define FAN_MODE_HIGH			BIT(5)
+ #define FAN_MODE_BOOST			BIT(6)
+ #define FAN_MODE_USER			BIT(7)
++#define UNIWILL_MODE_OFFICE		0xA0
++#define UNIWILL_MODE_GAMING		0x00
++#define UNIWILL_MODE_EXTREME		0x10
+ 
+ #define EC_ADDR_PWM_1			0x075B
+ 
+@@ -292,6 +296,8 @@
  #define CHARGING_PROFILE_STATIONARY	0x02
  #define TOUCHPAD_TOGGLE_OFF		BIT(6)
  
@@ -21,28 +39,34 @@ index 34b10fd..54cda88 100644
  #define EC_ADDR_CHARGE_CTRL		0x07B9
  #define CHARGE_CTRL_MASK		GENMASK(6, 0)
  #define CHARGE_CTRL_REACHED		BIT(7)
-@@ -439,6 +441,10 @@ static bool force;
+@@ -418,6 +424,7 @@ struct uniwill_data {
+ 	struct input_dev *input_device;
+ 	struct notifier_block nb;
+ 	struct mutex usb_c_power_priority_lock; /* Protects dependent bit write and state safe */
++	struct mutex profile_lock;	/* Protects 0x0751 platform_profile reads/writes */
+ 	enum usb_c_power_priority_options last_usb_c_power_priority_option;
+ };
+ 
+@@ -439,6 +446,10 @@ static bool force;
  module_param_unsafe(force, bool, 0);
  MODULE_PARM_DESC(force, "Force loading without checking for supported devices\n");
  
-+static bool manual_control = true;
++static bool manual_control;
 +module_param(manual_control, bool, 0444);
-+MODULE_PARM_DESC(manual_control, "Set EC ENABLE_MANUAL_CTRL bit on probe (set 0 to keep autonomous mode button)\n");
++MODULE_PARM_DESC(manual_control, "Set EC ENABLE_MANUAL_CTRL bit on probe (default: false to keep autonomous mode button)\n");
 +
  /*
   * Contains device specific data like the feature bitmap since
   * the associated registers are not always reliable.
-@@ -612,7 +618,9 @@ static bool uniwill_writeable_reg(struct device *dev, unsigned int reg)
- 	case EC_ADDR_RGB_BLUE:
- 	case EC_ADDR_BIOS_OEM_2:
- 	case EC_ADDR_KBD_STATUS:
-+	case EC_ADDR_OEM_3:
- 	case EC_ADDR_OEM_4:
-+	case EC_ADDR_MODE_INDEX:
- 	case EC_ADDR_CHARGE_CTRL:
- 	case EC_ADDR_LIGHTBAR_BAT_CTRL:
- 	case EC_ADDR_LIGHTBAR_BAT_RED:
-@@ -647,6 +655,7 @@ static bool uniwill_readable_reg(struct device *dev, unsigned int reg)
+@@ -606,6 +617,7 @@ static bool uniwill_writeable_reg(struct device *dev, unsigned int reg)
+ 	case EC_ADDR_LIGHTBAR_AC_GREEN:
+ 	case EC_ADDR_LIGHTBAR_AC_BLUE:
+ 	case EC_ADDR_BIOS_OEM:
++	case EC_ADDR_MANUAL_FAN_CTRL:
+ 	case EC_ADDR_TRIGGER:
+ 	case EC_ADDR_RGB_RED:
+ 	case EC_ADDR_RGB_GREEN:
+@@ -647,6 +659,7 @@ static bool uniwill_readable_reg(struct device *dev, unsigned int reg)
  	case EC_ADDR_LIGHTBAR_AC_GREEN:
  	case EC_ADDR_LIGHTBAR_AC_BLUE:
  	case EC_ADDR_BIOS_OEM:
@@ -50,7 +74,7 @@ index 34b10fd..54cda88 100644
  	case EC_ADDR_PWM_1:
  	case EC_ADDR_PWM_2:
  	case EC_ADDR_SUPPORT_1:
-@@ -658,7 +667,9 @@ static bool uniwill_readable_reg(struct device *dev, unsigned int reg)
+@@ -658,7 +671,9 @@ static bool uniwill_readable_reg(struct device *dev, unsigned int reg)
  	case EC_ADDR_RGB_BLUE:
  	case EC_ADDR_BIOS_OEM_2:
  	case EC_ADDR_KBD_STATUS:
@@ -60,7 +84,7 @@ index 34b10fd..54cda88 100644
  	case EC_ADDR_CHARGE_CTRL:
  	case EC_ADDR_LIGHTBAR_BAT_CTRL:
  	case EC_ADDR_LIGHTBAR_BAT_RED:
-@@ -686,13 +697,16 @@ static bool uniwill_volatile_reg(struct device *dev, unsigned int reg)
+@@ -686,15 +701,20 @@ static bool uniwill_volatile_reg(struct device *dev, unsigned int reg)
  	case EC_ADDR_SECOND_FAN_RPM_1:
  	case EC_ADDR_SECOND_FAN_RPM_2:
  	case EC_ADDR_BAT_ALERT:
@@ -75,9 +99,13 @@ index 34b10fd..54cda88 100644
  	case EC_ADDR_SWITCH_STATUS:
 +	case EC_ADDR_BIOS_OEM_2:
  	case EC_ADDR_KBD_STATUS:
++	case EC_ADDR_OEM_3:
  	case EC_ADDR_OEM_4:
++	case EC_ADDR_MODE_INDEX:
  	case EC_ADDR_CHARGE_CTRL:
-@@ -1216,6 +1230,38 @@ static ssize_t usb_powershare_high_show(struct device *dev, struct device_attrib
+ 	case EC_ADDR_USB_C_POWER_PRIORITY:
+ 		return true;
+@@ -1216,6 +1236,118 @@ static ssize_t usb_powershare_high_show(struct device *dev, struct device_attrib
  
  static DEVICE_ATTR_RW(usb_powershare_high);
  
@@ -113,10 +141,90 @@ index 34b10fd..54cda88 100644
 +
 +static DEVICE_ATTR_RO(ec_mode_regs);
 +
++static int uniwill_platform_profile_probe(void *drvdata, unsigned long *choices)
++{
++	set_bit(PLATFORM_PROFILE_LOW_POWER, choices);
++	set_bit(PLATFORM_PROFILE_BALANCED, choices);
++	set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
++
++	return 0;
++}
++
++static int uniwill_platform_profile_get(struct device *dev, enum platform_profile_option *profile)
++{
++	struct uniwill_data *data = dev_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	guard(mutex)(&data->profile_lock);
++
++	ret = regmap_read(data->regmap, EC_ADDR_MANUAL_FAN_CTRL, &val);
++	if (ret < 0)
++		return ret;
++
++	switch (val) {
++	case UNIWILL_MODE_OFFICE:
++		*profile = PLATFORM_PROFILE_LOW_POWER;
++		return 0;
++	case UNIWILL_MODE_GAMING:
++		*profile = PLATFORM_PROFILE_BALANCED;
++		return 0;
++	case UNIWILL_MODE_EXTREME:
++		*profile = PLATFORM_PROFILE_PERFORMANCE;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int uniwill_platform_profile_set(struct device *dev, enum platform_profile_option profile)
++{
++	struct uniwill_data *data = dev_get_drvdata(dev);
++	unsigned int val;
++
++	switch (profile) {
++	case PLATFORM_PROFILE_LOW_POWER:
++		val = UNIWILL_MODE_OFFICE;
++		break;
++	case PLATFORM_PROFILE_BALANCED:
++		val = UNIWILL_MODE_GAMING;
++		break;
++	case PLATFORM_PROFILE_PERFORMANCE:
++		val = UNIWILL_MODE_EXTREME;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	guard(mutex)(&data->profile_lock);
++
++	return regmap_write(data->regmap, EC_ADDR_MANUAL_FAN_CTRL, val);
++}
++
++static const struct platform_profile_ops uniwill_platform_profile_ops = {
++	.probe = uniwill_platform_profile_probe,
++	.profile_get = uniwill_platform_profile_get,
++	.profile_set = uniwill_platform_profile_set,
++};
++
++static int uniwill_platform_profile_init(struct uniwill_data *data)
++{
++	struct device *ppdev;
++	int ret;
++
++	ret = devm_mutex_init(data->dev, &data->profile_lock);
++	if (ret < 0)
++		return ret;
++
++	ppdev = devm_platform_profile_register(data->dev, DRIVER_NAME, data,
++					       &uniwill_platform_profile_ops);
++	return PTR_ERR_OR_ZERO(ppdev);
++}
++
  static struct attribute *uniwill_attrs[] = {
  	/* Keyboard-related */
  	&dev_attr_fn_lock.attr,
-@@ -1228,6 +1274,8 @@ static struct attribute *uniwill_attrs[] = {
+@@ -1228,6 +1360,8 @@ static struct attribute *uniwill_attrs[] = {
  	&dev_attr_usb_c_power_priority.attr,
  	&dev_attr_ac_auto_boot.attr,
  	&dev_attr_usb_powershare_high.attr,
@@ -125,7 +233,7 @@ index 34b10fd..54cda88 100644
  	NULL
  };
  
-@@ -1236,6 +1284,9 @@ static umode_t uniwill_attr_is_visible(struct kobject *kobj, struct attribute *a
+@@ -1236,6 +1370,9 @@ static umode_t uniwill_attr_is_visible(struct kobject *kobj, struct attribute *a
  	struct device *dev = kobj_to_dev(kobj);
  	struct uniwill_data *data = dev_get_drvdata(dev);
  
@@ -135,7 +243,7 @@ index 34b10fd..54cda88 100644
  	if (attr == &dev_attr_fn_lock.attr) {
  		if (uniwill_device_supports(data, UNIWILL_FEATURE_FN_LOCK))
  			return attr->mode;
-@@ -2333,7 +2384,8 @@ static void uniwill_disable_manual_control(void *context)
+@@ -2333,7 +2470,8 @@ static void uniwill_disable_manual_control(void *context)
  {
  	struct uniwill_data *data = context;
  
@@ -145,7 +253,7 @@ index 34b10fd..54cda88 100644
  }
  
  static int uniwill_ec_init(struct uniwill_data *data)
-@@ -2348,6 +2400,11 @@ static int uniwill_ec_init(struct uniwill_data *data)
+@@ -2348,6 +2486,11 @@ static int uniwill_ec_init(struct uniwill_data *data)
  	data->project_id = value;
  	dev_dbg(data->dev, "Project ID: %u\n", value);
  
@@ -157,6 +265,17 @@ index 34b10fd..54cda88 100644
  	ret = regmap_set_bits(data->regmap, EC_ADDR_AP_OEM, ENABLE_MANUAL_CTRL);
  	if (ret < 0)
  		return ret;
+@@ -2428,6 +2571,10 @@ static int uniwill_probe(struct platform_device *pdev)
+ 	if (ret < 0)
+ 		return ret;
+ 
++	ret = uniwill_platform_profile_init(data);
++	if (ret < 0)
++		return ret;
++
+ 	return uniwill_input_init(data);
+ }
+ 
 -- 
 2.55.0.windows.3
 

@@ -35,7 +35,7 @@ from ..config import (
     MIN_CPU_PL_W,
     MIN_CTGP_OFFSET,
     MIN_EFFECT_INTERVAL_MS,
-    load_config,
+    PLATFORM_PROFILE_TO_MODE,
     save_config,
 )
 from ..effects import RgbEffectEngine
@@ -88,10 +88,10 @@ BATTERY_MODES: list[tuple[str, str, str]] = [
 ]
 
 PERF_MODE_BUTTONS: list[tuple[str, str, str]] = [
-    ("Ofis (45W / ~50W)", "office", "CPU PL1/PL2: 45/45 W • nvidia-powerd durdurulur (~50 W sabit) • power-saver"),
-    ("Oyun (75W / DB Açık)", "gaming", "CPU PL1/PL2: 75/85 W • nvidia-powerd aktif (Dynamic Boost ~115 W, cTGP +50) • balanced"),
-    ("Extreme (130W / DB Açık)", "extreme", "CPU PL1/PL2: 130/140 W • nvidia-powerd aktif (Dynamic Boost ~115 W, cTGP +65) • performance"),
-    ("Özel Mod", "custom", "Fabrika Extreme tavanı içinde özel CPU PL1/PL2 ve cTGP ofseti (0 = DB Kapalı, >0 = DB Açık)"),
+    ("Ofis / Yeşil", "office", "Donanım platform_profile=low-power (EC 0x0751=0xA0) • CPU 45/45 W • GPU ~50 W"),
+    ("Oyun / Mavi", "gaming", "Donanım platform_profile=balanced (EC 0x0751=0x00) • CPU 75/85 W • Dynamic Boost"),
+    ("Extreme / Mor", "extreme", "Donanım platform_profile=performance (EC 0x0751=0x10) • CPU 130/140 W • Dynamic Boost"),
+    ("Özel Mod", "custom", "Fabrika Extreme tavanı içinde özel CPU PL1/PL2 ve cTGP ofseti"),
 ]
 
 
@@ -484,7 +484,7 @@ class MainWindow(QMainWindow):
         p_lay.setContentsMargins(16, 12, 16, 12)
         p_lay.setSpacing(8)
 
-        p_title = QLabel("Performans Modu (CPU RAPL + GPU cTGP), Panel & GPU Modu")
+        p_title = QLabel("Donanım Performans Modu (EC 0x0751), Panel & GPU Modu")
         p_title.setObjectName("SectionTitle")
         p_lay.addWidget(p_title)
 
@@ -537,9 +537,6 @@ class MainWindow(QMainWindow):
         cp_lay.addWidget(self._slider_ctgp, 1, 1, 1, 2)
         cp_lay.addWidget(btn_apply_custom, 1, 3)
         p_lay.addWidget(self._custom_perf_wrap)
-
-        self._platform_profile_container = QHBoxLayout()
-        p_lay.addLayout(self._platform_profile_container)
 
         # Canlı RAPL / GPU Tavan / GPU Modu bilgisi (ayrı satır, wordWrap açık — çakışma yok)
         self._lbl_epp_gpu_limit = QLabel("CPU PL1/PL2: —  |  GPU Tavan: —")
@@ -652,6 +649,9 @@ class MainWindow(QMainWindow):
 
     def _quit_app(self) -> None:
         self._force_quit = True
+        if self._save_debounce_timer.isActive():
+            self._save_debounce_timer.stop()
+            save_config(self._config)
         self._effect_engine.stop()
         self._sleep_monitor.stop()
         self._idle_controller.stop()
@@ -659,6 +659,9 @@ class MainWindow(QMainWindow):
         self.close()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._save_debounce_timer.isActive():
+            self._save_debounce_timer.stop()
+            save_config(self._config)
         if not self._force_quit and self._config.minimize_to_tray and QSystemTrayIcon.isSystemTrayAvailable():
             event.ignore()
             self.hide()
@@ -799,17 +802,34 @@ class MainWindow(QMainWindow):
         )
         self._show_status("Etkinlik algılandı — klavye aydınlatması geri açıldı.")
 
+    def _switch_to_static_if_rainbow(self) -> bool:
+        """Gökkuşağı modundayken tek renk seçilirse otomatik Sabit Renk moduna geçer."""
+        if self._config.keyboard.effect != "rainbow":
+            return False
+        self._config.keyboard.effect = "static"
+        static_idx = max(0, self._combo_effect.findData("static"))
+        self._combo_effect.blockSignals(True)
+        self._combo_effect.setCurrentIndex(static_idx)
+        self._combo_effect.blockSignals(False)
+        return True
+
     def _on_wheel_changed(self, r: int, g: int, b: int) -> None:
         self._config.keyboard.color = [r, g, b]
-        # Aktif efekti durdurmadan/kaybetmeden temel rengi anlık güncelle
-        self._effect_engine.update_base_color((r, g, b))
+        if self._switch_to_static_if_rainbow():
+            self._apply_keyboard_engine()
+        else:
+            # Nefes Alma / Dalga modlarında efekti bozmadan temel rengi güncelle
+            self._effect_engine.update_base_color((r, g, b))
         self._restart_auto_off_timer()
         self._save_debounce_timer.start()
 
     def _select_preset_color(self, rgb: tuple[int, int, int]) -> None:
         self._color_wheel.set_rgb(*rgb)
         self._config.keyboard.color = [rgb[0], rgb[1], rgb[2]]
-        self._effect_engine.update_base_color(rgb)
+        if self._switch_to_static_if_rainbow():
+            self._apply_keyboard_engine()
+        else:
+            self._effect_engine.update_base_color(rgb)
         self._restart_auto_off_timer()
         self._save_debounce_timer.start()
 
@@ -935,6 +955,7 @@ class MainWindow(QMainWindow):
                 ctgp_offset=int(prof["ctgp_offset"]),
                 os_profile=str(prof["os_profile"]),
                 dynamic_boost=bool(prof.get("dynamic_boost", True)),
+                platform_profile=str(prof.get("platform_profile", "")),
             )
             save_config(self._config)
             self._show_status(msg)
@@ -1099,13 +1120,23 @@ class MainWindow(QMainWindow):
         rapl_txt = f"PL1/PL2: {snap.cpu_pl1_w}/{snap.cpu_pl2_w} W" if (snap.cpu_pl1_w and snap.cpu_pl2_w) else f"EPP: {epp}"
         self._lbl_epp_gpu_limit.setText(f"{rapl_txt}  |  GPU: {gpu_lim_txt}  |  {snap.gpu_mode_detected}")
 
-        if snap.platform_profile and snap.platform_profile_choices:
-            self._lbl_power_info.setText(f"ACPI platform_profile aktif: {snap.platform_profile}")
-            self._rebuild_platform_profile_buttons(snap.platform_profile, snap.platform_profile_choices)
+        # Fiziksel mod tuşuyla (EC 0x0751) değişen platform_profile'ı arayüzle canlı senkronize et
+        if snap.platform_profile in PLATFORM_PROFILE_TO_MODE and self._config.performance.mode != "custom":
+            hw_mode = PLATFORM_PROFILE_TO_MODE[snap.platform_profile]
+            if hw_mode != self._config.performance.mode:
+                self._config.performance.mode = hw_mode
+                if hw_mode in self._perf_buttons:
+                    self._perf_buttons[hw_mode].setChecked(True)
+
+        if snap.platform_profile:
+            self._lbl_power_info.setText(
+                f"Donanım platform_profile aktif ({snap.platform_profile}) — "
+                "fiziksel mod tuşu ve arayüz butonları EC 0x0751 üzerinden canlı senkronizedir."
+            )
         else:
             self._lbl_power_info.setText(
-                "Fabrika profilleri Intel RAPL + uniwill ctgp_offset + powerprofilesctl ile güvenli çalışır "
-                "(fiziksel mod tuşu F14 → slayer-control-center --cycle-profile)."
+                "platform_profile bu çekirdekte yok (stok sürücü). "
+                "Yedek mod olarak Intel RAPL + nvidia-powerd + powerprofilesctl kullanılıyor."
             )
 
         cur_mode_lbl = str(FACTORY_PROFILES.get(self._config.performance.mode, {}).get("label", "Özel Mod"))

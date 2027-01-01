@@ -23,10 +23,17 @@ GPU_BASE_TGP_W = 50
 MIN_CTGP_OFFSET = 0
 MAX_CTGP_OFFSET = 65  # 50 W + 65 W = 115 W max TGP
 
-# Windows fabrika JSON dosyalarından doğrulanmış profiller + Linux nvidia-powerd Dynamic Boost durumu
+# Windows fabrika JSON dosyaları + X7T-5070 doğrulanmış 0x0751 platform_profile eşleşmesi
+PLATFORM_PROFILE_TO_MODE: dict[str, str] = {
+    "low-power": "office",
+    "balanced": "gaming",
+    "performance": "extreme",
+}
+
 FACTORY_PROFILES: dict[str, dict[str, object]] = {
     "office": {
-        "label": "Ofis Modu",
+        "label": "Ofis Modu (Yeşil)",
+        "platform_profile": "low-power",  # EC 0x0751 = 0xA0
         "os_profile": "power-saver",
         "pl1_w": 45,
         "pl2_w": 45,
@@ -34,20 +41,22 @@ FACTORY_PROFILES: dict[str, dict[str, object]] = {
         "dynamic_boost": False,  # nvidia-powerd durdurulur (~50 W sabit)
     },
     "gaming": {
-        "label": "Oyun Modu",
+        "label": "Oyun Modu (Mavi)",
+        "platform_profile": "balanced",  # EC 0x0751 = 0x00
         "os_profile": "balanced",
         "pl1_w": 75,
         "pl2_w": 85,
         "ctgp_offset": 50,
-        "dynamic_boost": True,  # nvidia-powerd başlatılır (Dynamic Boost aktif, 100-115 W)
+        "dynamic_boost": True,  # nvidia-powerd başlatılır (Dynamic Boost aktif)
     },
     "extreme": {
-        "label": "Extreme / Turbo",
+        "label": "Extreme / Turbo (Mor)",
+        "platform_profile": "performance",  # EC 0x0751 = 0x10
         "os_profile": "performance",
         "pl1_w": 130,
         "pl2_w": 140,
         "ctgp_offset": 65,
-        "dynamic_boost": True,  # nvidia-powerd başlatılır (Dynamic Boost aktif, ~115 W)
+        "dynamic_boost": True,  # nvidia-powerd başlatılır (Dynamic Boost aktif)
     },
 }
 
