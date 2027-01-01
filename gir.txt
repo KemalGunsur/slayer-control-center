@@ -1,0 +1,12 @@
+sudo pacman -Sy --needed linux-cachyos-headers dkms git patch make clang lld llvm
+sudo ln -sfn /lib/modules/7.3.9-1-cachyos/build /lib/modules/7.3.5-2-cachyos/build
+sudo sed -i 's/7\.3\.9-1-cachyos/7.3.5-2-cachyos/g' \
+  /lib/modules/7.3.9-1-cachyos/build/include/generated/utsrelease.h \
+  /lib/modules/7.3.9-1-cachyos/build/include/config/kernel.release
+
+
+2
+
+git clone https://github.com/KemalGunsur/slayer-control-center
+cd slayer-control-center
+bash kurulum.sh
